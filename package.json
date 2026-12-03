@@ -1,0 +1,46 @@
+{
+  "name": "talktopi",
+  "version": "0.1.0",
+  "description": "Chats privados y llamadas de voz con agentes Pi locales.",
+  "author": "TalkToPi",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc -b && vite build",
+    "electron:dev": "concurrently -k \"npm:dev\" \"wait-on http://127.0.0.1:5173 && electron .\"",
+    "electron": "electron .",
+    "dist:win": "npm run build && electron-builder --win nsis",
+    "test": "node --test tests/*.cjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "vite": "^6.0.5",
+    "wait-on": "^8.0.1"
+  },
+  "build": {
+    "appId": "dev.talktopi.app",
+    "productName": "TalkToPi",
+    "asar": true,
+    "asarUnpack": ["node_modules/@earendil-works/pi-coding-agent/**", "node_modules/@earendil-works/pi-*/**", "whisper/**", "electron/permission-gate.mjs"],
+    "directories": {"output": "release"},
+    "files": ["dist/**", "electron/**", "whisper/**", "package.json", "node_modules/**"],
+    "win": {"target": ["nsis"], "icon": "electron/logo-pi-chat.ico", "requestedExecutionLevel": "asInvoker", "artifactName": "TalkToPi-${version}-Setup-${arch}.${ext}"},
+    "nsis": {"oneClick": false, "perMachine": false, "allowToChangeInstallationDirectory": true}
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "typescript": "~5.6.2"
+  }
+}

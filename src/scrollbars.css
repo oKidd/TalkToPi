@@ -1,0 +1,29 @@
+/* Barras de desplazamiento discretas, integradas con la paleta oscura y violeta. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #554665 #19181f;
+}
+
+*::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+
+*::-webkit-scrollbar-track {
+  background: #19181f;
+  border-radius: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #554665;
+  border: 2px solid #19181f;
+  border-radius: 8px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: #8d70ad;
+}
+
+*::-webkit-scrollbar-corner {
+  background: #19181f;
+}

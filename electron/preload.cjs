@@ -1,0 +1,11 @@
+const { contextBridge, ipcRenderer } = require('electron');
+const allowed = new Set(['status','message','history','speech','level','activity','diagnostic','confirm-close','tool-approval','tool-approval-resolved']);
+contextBridge.exposeInMainWorld('talk', {
+  invoke: (action, data) => ipcRenderer.invoke('talk:command', action, data),
+  on: (name, callback) => {
+    if (!allowed.has(name)) throw Error('Evento no permitido');
+    const listener = (_event, value) => callback(value);
+    ipcRenderer.on(`talk:${name}`, listener);
+    return () => ipcRenderer.removeListener(`talk:${name}`, listener);
+  }
+});

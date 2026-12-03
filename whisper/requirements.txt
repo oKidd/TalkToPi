@@ -1,0 +1,7 @@
+faster-whisper>=1.1,<2
+sounddevice>=0.5,<1
+numpy>=1.26,<3
+gTTS>=2.5,<3
+edge-tts>=7,<8
+huggingface-hub>=0.13,<2
+click>=8,<8.2

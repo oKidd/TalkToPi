@@ -1,0 +1,648 @@
+const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { StringDecoder } = require('node:string_decoder');
+const os = require('node:os');
+const { resolvePiInvocation } = require('./pi-runtime.cjs');
+
+let win, worker, workerReady = false, connected = false, dialing = false, muted = false, allowClose = false, closePromptOpen = false;
+let chats = [], groups = [], selectedId = '', activeGroupId = '', participantIds = [], focusedId = '', deafenedIds = [], inputDevice = null, inputDevices = [];
+let voiceEngine = 'edge', whisperModel = 'small', modelPreference = '', activity = 'Listo', errorText = '', level = 0, generation = 0, speechId = 0, speechTimer, speechChatId = '';
+const clients = new Map(), starting = new Map(), groupPromptQueues = new Map(), privatePromptQueues = new Map(), pendingGroupMessages = new Map(), pendingApprovals = new Map();
+function resourceUsage(){const metrics=app.getAppMetrics(),cpuPercent=Math.min(100,Math.round(metrics.reduce((sum,item)=>sum+(item.cpu?.percentCPUUsage||0),0))),memory=metrics.reduce((sum,item)=>sum+(item.memory?.workingSetSize||0),0)*1024,total=os.totalmem();return {cpuPercent,memoryMB:Math.round(memory/1024/1024),memoryPercent:total?Math.min(100,Math.round(memory/total*100)):0};}
+const speechQueue = [];
+const avatarColors=['#7254c8','#287f82','#3e69b5','#a44972','#b45d35','#668b3c','#397a9b','#9b4c4c','#8560a8','#9a7a2f'];
+const randomAgentColor=used=>{const available=avatarColors.filter(color=>!used.has(color));return available.length?available[Math.floor(Math.random()*available.length)]:avatarColors[Math.floor(Math.random()*avatarColors.length)];};
+const profiles = [
+  {name:'Luna',voice:'es-MX-DaliaNeural',accent:'com.mx'}, {name:'Nico',voice:'es-MX-JorgeNeural',accent:'com.mx'},
+  {name:'Sol',voice:'es-ES-ElviraNeural',accent:'es'}, {name:'Teo',voice:'es-ES-AlvaroNeural',accent:'es'},
+  {name:'Mora',voice:'es-AR-ElenaNeural',accent:'com.ar'}, {name:'Río',voice:'es-AR-TomasNeural',accent:'com.ar'},
+  {name:'Vera',voice:'es-CO-SalomeNeural',accent:'com'}, {name:'Ciro',voice:'es-CO-GonzaloNeural',accent:'com'}
+];
+function whisperDirectory(){return app.isPackaged?path.join(process.resourcesPath,'app.asar.unpacked','whisper'):path.join(__dirname,'../whisper');}
+function whisperFile(name){return path.join(whisperDirectory(),name);}
+function python(){
+  if(process.env.TALKTOPI_PYTHON)return process.env.TALKTOPI_PYTHON;
+  const userRuntime=path.join(app.getPath('userData'),'python-env',process.platform==='win32'?'Scripts/python.exe':'bin/python');
+  if(fs.existsSync(userRuntime))return userRuntime;
+  const developmentRuntime=path.join(__dirname,'../.venv',process.platform==='win32'?'Scripts/python.exe':'bin/python');
+  if(!app.isPackaged&&fs.existsSync(developmentRuntime))return developmentRuntime;
+  return 'python';
+}
+let whisperSetupTask=null;
+const dataFile = () => path.join(app.getPath('userData'),'chats.json');
+const settingsFile = () => path.join(app.getPath('userData'),'settings.json');
+const chatById = id => chats.find(c => c.id === id);
+const groupById = id => groups.find(g => g.id === id);
+function persist() {
+  const file=dataFile();fs.mkdirSync(path.dirname(file),{recursive:true});
+  const temporary=file+'.tmp';fs.writeFileSync(temporary,JSON.stringify({version:2,selectedId,muted,inputDevice,voiceEngine,whisperModel,modelPreference,chats,groups}), 'utf8');
+  fs.renameSync(temporary,file);
+}
+function newProfile(){
+  // Cinco tonos discretos: variaciones audibles pero naturales. Primero se usan
+  // las ocho voces; después solo se reutiliza una voz con un tono nuevo.
+  const pitches=[.96,.98,1,1.02,1.04];
+  const usedVoices=new Set(chats.map(c=>c.voice));
+  const usedVoicePitch=new Set(chats.map(c=>`${c.voice}:${c.pitch}`));
+  const usedAccentPitch=new Set(chats.map(c=>`${c.accent}:${c.pitch}`));
+  const available=profiles.flatMap(profile=>pitches.filter(pitch=>
+    !usedVoicePitch.has(`${profile.voice}:${pitch}`)&&!usedAccentPitch.has(`${profile.accent}:${pitch}`)
+  ).map(pitch=>({...profile,pitch})));
+  if(!available.length)throw Error('Se agotaron las combinaciones de voz y tono disponibles.');
+  const fresh=available.filter(p=>!usedVoices.has(p.voice));
+  const pool=fresh.length?fresh:available;
+  const profile=pool[Math.floor(Math.random()*pool.length)];
+  const usedNames=new Set(chats.map(c=>c.name));
+  let name=profile.name;
+  if(usedNames.has(name)){let suffix=2;while(usedNames.has(`${name} ${suffix}`))suffix++;name=`${name} ${suffix}`;}
+  return {name,voice:profile.voice,accent:profile.accent,pitch:profile.pitch};
+}
+function loadData(){
+  try {
+    const data=JSON.parse(fs.readFileSync(dataFile(),'utf8'));
+    if(!Array.isArray(data.chats))throw Error('Datos inválidos');
+    chats=data.chats.filter(c=>typeof c.id==='string'&&typeof c.sessionId==='string'&&typeof c.project==='string'&&Array.isArray(c.messages));
+    groups=(Array.isArray(data.groups)?data.groups:[]).filter(g=>typeof g.id==='string'&&Array.isArray(g.memberIds)&&Array.isArray(g.messages)&&g.sessionIds);
+    for(const group of groups){group.cursors ||= {};group.color ||= '#7056c8';}
+    const usedColors=new Set();let colorsChanged=false;for(const chat of chats){if(!avatarColors.includes(chat.color)||usedColors.has(chat.color)){chat.color=randomAgentColor(usedColors);colorsChanged=true;}usedColors.add(chat.color);}if(colorsChanged)persist();
+    selectedId=(chatById(data.selectedId)||groupById(data.selectedId))?.id||chats[0]?.id||'';
+    muted=!!data.muted;inputDevice=Number.isInteger(data.inputDevice)?data.inputDevice:null;
+    voiceEngine=data.voiceEngine==='google'?'google':'edge';
+    whisperModel=['tiny','base','small','medium','large-v3'].includes(data.whisperModel)?data.whisperModel:'small';modelPreference=typeof data.modelPreference==='string'?data.modelPreference:'';
+  }catch(e){
+    if(fs.existsSync(dataFile())){const backup=dataFile()+'.corrupt-'+Date.now();fs.copyFileSync(dataFile(),backup);console.error('Se conservó una copia de los chats dañados en',backup,e);}
+    let project='';try{project=JSON.parse(fs.readFileSync(settingsFile(),'utf8')).project||'';}catch{}
+    const profile=newProfile();
+    chats=[{id:randomUUID(),sessionId:project?'talktopi-primary':randomUUID(),legacy:!!project,project,messages:[],color:randomAgentColor(new Set()),...profile}];
+    selectedId=chats[0].id;persist();
+  }
+  if(!chats.length){chats=[{id:randomUUID(),sessionId:randomUUID(),project:'',messages:[],color:randomAgentColor(new Set()),...newProfile()}];selectedId=chats[0].id;persist();}
+}
+function send(name, value){if(win&&!win.isDestroyed())win.webContents.send('talk:'+name,value);}
+function summaries(){return chats.map(c=>{const related=[...clients.values()].filter(item=>item.chat.id===c.id);const client=related.find(item=>item.busy)||clients.get(c.id);return {id:c.id,name:c.name,color:c.color||'#7254c8',role:c.role||'',project:c.project,sessionId:c.sessionId,voice:c.voice,accent:c.accent,pitch:c.pitch,busy:related.some(item=>item.busy),connected:related.some(item=>item.child.exitCode===null&&!item.child.killed),activity:client?.activity||'',model:client?.model||'',contextPercent:client?.contextPercent??c.contextPercent??null,compacting:!!client?.compacting,lastMessage:c.messages.at(-1)?.text||''};});}
+function groupSummaries(){return groups.map(g=>{const busyMemberIds=[...new Set([...clients.values()].filter(client=>client.group?.id===g.id&&client.busy).map(client=>client.chat.id))];return {id:g.id,name:g.name,icon:g.icon||'hash',color:g.color||'#7056c8',memberIds:g.memberIds,sessionIds:g.sessionIds,busyMemberIds,lastMessage:g.messages.at(-1)?.text||'',busy:busyMemberIds.length>0};});}
+function queuedPromptSummaries(){const items=[];for(const [key,queue] of privatePromptQueues){const client=clients.get(key);for(const item of queue)items.push({id:item.id,conversationId:client?.chat.id||key,agentName:client?.chat.name||'',text:item.text});}for(const [key,queue] of groupPromptQueues){const client=clients.get(key);for(const item of queue){const message=item.groupId&&groupById(item.groupId)?.messages.find(value=>value.id===item.messageId);items.push({id:item.messageId,conversationId:item.groupId,agentName:client?.chat.name||'',text:message?.text||pendingGroupMessages.get(item.messageId)?.text||''});}}return items;}
+function status(){return {chats:summaries(),groups:groupSummaries(),promptQueue:queuedPromptSummaries(),activePrompts:[...clients.values()].filter(client=>client.activePromptMessageId).map(client=>({id:client.activePromptMessageId,conversationId:client.group?.id||client.chat.id})),selectedId,activeGroupId,participantIds:[...participantIds],focusedId,deafenedIds:[...deafenedIds],speechChatId,connected,dialing,muted,workerReady,voiceEngine,whisperModel,modelPreference,inputDevice,inputDevices,level,activity,error:errorText};}
+function notify(){send('status',status());}
+function setActivity(text){activity=text;notify();}
+function fail(message){errorText=String(message);send('diagnostic',errorText);notify();}
+function appendMessage(chat,who,text,source,images,replyTo,id){
+  const message={id:id||randomUUID(),chatId:chat.id,who,name:who==='pi'?chat.name:'Tú',text,time:Date.now(),...(source?{source}:{}),...(images?.length?{images}:{})};
+  chat.messages.push(message);persist();send('message',message);notify();return message;
+}
+function appendGroupMessage(group,who,text,agent,source,images,id){
+  const message={id:id||randomUUID(),chatId:group.id,who,name:agent?.name||'Tú',agentId:agent?.id||null,text,time:Date.now(),...(source?{source}:{}),...(images?.length?{images}:{})};
+  group.messages.push(message);persist();send('message',message);notify();return message;
+}
+function createGroup(){
+  const members=participantIds.map(chatById).filter(Boolean);
+  const group={id:randomUUID(),name:`Grupo · ${members.map(c=>c.name).join(', ')}`,icon:'hash',color:'#7056c8',memberIds:members.map(c=>c.id),messages:[],sessionIds:Object.fromEntries(members.map(c=>[c.id,randomUUID()])),cursors:{}};
+  groups.push(group);activeGroupId=group.id;selectedId=group.id;persist();notify();return group;
+}
+function piInvocation(args=[]){
+  return resolvePiInvocation({args,env:process.env,appRoot:app.getAppPath(),resourcesPath:process.resourcesPath,packaged:app.isPackaged,electronPath:process.execPath});
+}
+function permissionExtensionPath(){return app.isPackaged?path.join(process.resourcesPath,'app.asar.unpacked','electron','permission-gate.mjs'):path.join(__dirname,'permission-gate.mjs');}
+function respondToolApproval(requestId,confirmed){
+  const client=pendingApprovals.get(requestId);if(!client)return false;
+  pendingApprovals.delete(requestId);
+  if(client.child.exitCode!==null||client.child.killed||!client.child.stdin.writable)return false;
+  client.child.stdin.write(JSON.stringify({type:'extension_ui_response',id:requestId,confirmed:!!confirmed})+'\n');return true;
+}
+function parseLines(stream,callback){const decoder=new StringDecoder('utf8');let buffer='';stream.on('data',chunk=>{buffer+=decoder.write(chunk);let pos;while((pos=buffer.indexOf('\n'))!==-1){const line=buffer.slice(0,pos).replace(/\r$/,'');buffer=buffer.slice(pos+1);if(line){try{callback(JSON.parse(line));}catch{send('diagnostic','Registro JSON inválido de un proceso');}}}});}
+function command(client,type,data={},timeout=60000){
+  if(!client||client.child.exitCode!==null||client.child.killed||!client.child.stdin.writable)return Promise.reject(Error('Pi no está disponible'));
+  const id=randomUUID();return new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{client.pending.delete(id);reject(Error(`Pi no respondió a ${type}`));},timeout);
+    client.pending.set(id,{resolve,reject,timer});
+    client.child.stdin.write(JSON.stringify({id,type,...data})+'\n',err=>{if(err){clearTimeout(timer);client.pending.delete(id);reject(err);}});
+  });
+}
+function updateContextUsage(client,message){
+  const usage=message?.usage;if(!usage||!client.contextWindow)return;
+  const used=Number(usage.input||0)+Number(usage.cacheRead||0)+Number(usage.cacheWrite||0);
+  client.contextPercent=Math.min(100,Math.round(used/client.contextWindow*100));
+  client.chat.contextPercent=client.contextPercent;persist();
+}
+function piRecord(client,r){
+  if(r.type==='extension_ui_request'){
+    if(r.method==='confirm'&&r.id){pendingApprovals.set(r.id,client);send('tool-approval',{id:r.id,chatId:client.chat.id,agentName:client.chat.name,title:r.title||'Confirmar acción',message:r.message||''});}
+    return;
+  }
+  if(r.type==='response'&&r.id&&client.pending.has(r.id)){
+    const p=client.pending.get(r.id);client.pending.delete(r.id);clearTimeout(p.timer);
+    r.success?p.resolve(r.data):p.reject(Error(r.error||'Pi rechazó el comando'));return;
+  }
+  if(clients.get(client.key)!==client)return;
+  if(r.type==='tool_execution_start'){client.activity=`Ejecutando ${r.toolName||'herramienta'}`;send('diagnostic',`${client.chat.name}: ${client.activity}`);notify();}
+  if(r.type==='compaction_start'){client.compacting=true;client.activity='Organizando contexto';notify();}
+  if(r.type==='compaction_end'||r.type==='auto_compaction_end'){client.compacting=false;notify();}
+  if(r.type==='auto_retry_start'){client.activity='Reintentando respuesta';notify();}
+  if(r.type==='message_end'&&r.message?.role==='assistant'){
+    updateContextUsage(client,r.message);
+    if(r.message.stopReason==='error')client.turnError=r.message.errorMessage||'El proveedor devolvió un error';
+    const text=(r.message.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('\n').trim();
+    if(text)client.lastText=text;
+  }
+  if(r.type==='agent_settled'&&client.busy){
+    client.busy=false;client.activePromptMessageId='';
+    if(client.turnError)fail(`${client.chat.name}: ${client.turnError}`);
+    else if(!r.aborted&&client.lastText){
+      if(client.group)appendGroupMessage(client.group,'pi',client.lastText,client.chat);
+      else appendMessage(client.chat,'pi',client.lastText);
+      if(connected&&participantIds.includes(client.chat.id))enqueueSpeech(client.chat,client.lastText);
+    }
+    client.lastText='';client.turnError='';client.activity='Listo';notify();resumeMic();
+    if(client.group)runGroupPromptQueue(client);else runPrivatePromptQueue(client);
+  }
+}
+async function ensurePi(chat,group){
+  if(!chat||!chat.project||!fs.existsSync(chat.project))throw Error('Selecciona una carpeta de proyecto existente para este chat');
+  const key=group?`${group.id}:${chat.id}`:chat.id;
+  if(starting.has(key))return starting.get(key);
+  if(clients.has(key))return clients.get(key);
+  const task=(async()=>{
+    const args=['--mode','rpc','--session-id',group?group.sessionIds[chat.id]:chat.sessionId,
+      '--extension',permissionExtensionPath(),
+      ...(modelPreference?['--model',modelPreference]:[]),
+      '--append-system-prompt',`En TalkToPi te llamas ${chat.name}. Reconoce ese nombre como el tuyo.${chat.role?` Tu rol asignado es: ${chat.role}. Actúa de acuerdo con ese rol y prioriza las tareas relacionadas con él, sin dejar de responder a instrucciones explícitas del usuario.`:''} Trabajas en el proyecto ${chat.project}. Cuando el usuario se dirija a ti, responde como ${chat.name}, agente Pi de este chat; no te hagas pasar por otros agentes de la llamada.`];
+    if(group||!chat.legacy)args.push('--session-dir',path.join(app.getPath('userData'),'sessions'));
+    const invocation=piInvocation(args);
+    const child=spawn(invocation.command,invocation.args,{cwd:chat.project,env:invocation.env,windowsHide:true,stdio:['pipe','pipe','pipe']});
+    const client={key,chat,group,child,pending:new Map(),model:'',contextWindow:0,contextPercent:chat.contextPercent??null,compacting:false,activity:'Conectando con Pi',busy:false,lastText:'',turnError:''};
+    clients.set(key,client);notify();
+    let startupError;
+    child.on('error',e=>{startupError=e;for(const p of client.pending.values()){clearTimeout(p.timer);p.reject(e);}client.pending.clear();});
+    child.on('exit',code=>{
+      for(const [id,pendingClient] of pendingApprovals)if(pendingClient===client){pendingApprovals.delete(id);send('tool-approval-resolved',{id});}
+      for(const p of client.pending.values()){clearTimeout(p.timer);p.reject(Error(`Pi se cerró (${code})`));}client.pending.clear();
+      if(clients.get(key)===client){clients.delete(key);client.busy=false;fail(`${chat.name}: Pi se cerró (${code})`);if(connected&&participantIds.includes(chat.id))removeParticipant(chat.id);notify();}
+    });
+    child.stderr.on('data',b=>{const line=String(b).trim();if(line)send('diagnostic',`${chat.name}: ${line.slice(0,300)}`);});
+    parseLines(child.stdout,r=>piRecord(client,r));
+    try{
+      const state=await command(client,'get_state',{},60000);
+      if(!state?.model?.id)throw Error('No hay un modelo seleccionado en Pi');
+      client.model=`${state.model.provider}/${state.model.id}`;client.contextWindow=Number(state.model.contextWindow)||0;client.activity='Listo';
+      // Conciliar con Pi en cada arranque: conserva el historial local completo incluso
+      // después de compactar y recupera mensajes finalizados tras un cierre abrupto.
+      const history=await command(client,'get_messages',{},60000);
+      const latestAssistant=[...(history?.messages||[])].reverse().find(message=>message.role==='assistant'&&message.usage);
+      if(latestAssistant)updateContextUsage(client,latestAssistant);
+      if(group){
+        const saved=new Map(),observed=new Map();
+        for(const m of group.messages)if(m.who==='pi'&&m.agentId===chat.id&&m.source!=='greeting')saved.set(m.text,(saved.get(m.text)||0)+1);
+        for(const m of history?.messages||[]){
+          if(m.role!=='assistant'||m.stopReason==='error')continue;
+          const text=(m.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('\n').trim();
+          if(!text)continue;
+          const count=(observed.get(text)||0)+1;observed.set(text,count);
+          if(count>(saved.get(text)||0))appendGroupMessage(group,'pi',text,chat,'recovered');
+        }
+        notify();return client;
+      }
+      const saved=new Map(),observed=new Map();
+      for(const m of chat.messages){
+        if(m.source==='greeting')continue;
+        const key=JSON.stringify([m.who,m.text]);saved.set(key,(saved.get(key)||0)+1);
+      }
+      let imported=false;
+      for(const m of history?.messages||[]){
+        if(m.role!=='user'&&m.role!=='assistant')continue;
+        const text=typeof m.content==='string'?m.content:(m.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('\n');
+        if(!text?.trim()||m.stopReason==='error')continue;
+        const who=m.role==='user'?'you':'pi';const key=JSON.stringify([who,text.trim()]);
+        const count=(observed.get(key)||0)+1;observed.set(key,count);
+        if(count<=(saved.get(key)||0))continue;
+        chat.messages.push({id:randomUUID(),chatId:chat.id,who,name:who==='you'?'Tú':chat.name,text:text.trim(),time:m.timestamp||Date.now()});imported=true;
+      }
+      if(imported){persist();send('history',{chatId:chat.id,messages:chat.messages});}
+      notify();return client;
+    }catch(e){clients.delete(key);child.kill();throw Error(startupError?.message||e.message);}
+  })();
+  starting.set(key,task);try{return await task;}finally{starting.delete(key);}
+}
+function workerCommand(cmd){if(worker?.stdin?.writable)worker.stdin.write(JSON.stringify(typeof cmd==='string'?{type:cmd}:cmd)+'\n');}
+function pauseMic(){workerCommand('pause');}
+async function interrupt(chatId,agentId){
+  const group=groupById(chatId);
+  const targets=[...clients.values()].filter(client=>client.busy&&(agentId?client.chat.id===agentId&&(!group||client.group?.id===group.id):group?client.group?.id===group.id:client.chat.id===chatId));
+  if(!targets.length)throw Error('El agente ya no está trabajando');
+  await Promise.all(targets.map(client=>command(client,'abort',{},10000)));
+  return status();
+}
+function participantBusy(){return [...clients.values()].some(client=>client.busy&&participantIds.includes(client.chat.id));}
+const greetingOptions=['¡Hola!','¡Buenas!','¡Ey!','¡Qué tal!','¡Hey!','¡Saludos!','¡Qué onda!','¡Hola, hola!'];
+let greetingBag=[];
+function casualGreeting(){if(!greetingBag.length){greetingBag=[...greetingOptions];for(let i=greetingBag.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[greetingBag[i],greetingBag[j]]=[greetingBag[j],greetingBag[i]];}}return greetingBag.pop();}
+function resumeMic(){if(connected&&!muted&&!speechActive()&&(!participantBusy()||!!groupById(activeGroupId)))workerCommand('resume');}
+function speechActive(){return speechIdInProgress!==null||speechQueue.length>0;}
+let speechIdInProgress=null;
+let speechGeneration=Promise.resolve();
+function stopSpeech(){clearTimeout(speechTimer);speechId++;speechIdInProgress=null;speechChatId='';speechQueue.length=0;send('speech',{type:'stop'});notify();}
+function cleanSpeechText(text){
+  return String(text||'')
+    .replace(/```[^\n]*\n?/g,'').replace(/~~~[^\n]*\n?/g,'')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g,'$1').replace(/\[([^\]]+)\]\([^)]*\)/g,'$1')
+    .replace(/^\s{0,3}#{1,6}\s+/gm,'').replace(/^\s*>\s?/gm,'')
+    .replace(/^\s*[-+*]\s+/gm,'').replace(/^\s*\d+[.)]\s+/gm,'')
+    .replace(/^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/gm,'')
+    .replace(/\*\*|__|~~|[*_`]/g,'')
+    .replace(/[\p{Extended_Pictographic}\uFE0F\u200D\u{1F3FB}-\u{1F3FF}\u{1F1E6}-\u{1F1FF}]/gu,'')
+    .replace(/\n{3,}/g,'\n\n').trim();
+}
+function generateSpeech(chat,text){
+  return new Promise((resolve,reject)=>{
+    const child=spawn(python(),['-u',whisperFile('tts.py'),voiceEngine,chat.voice,chat.accent,text],{windowsHide:true,stdio:['ignore','pipe','pipe']});
+    const chunks=[];let size=0,stderr='',settled=false;
+    const finish=(error,audio)=>{if(settled)return;settled=true;clearTimeout(timeout);error?reject(error):resolve(audio);};
+    const timeout=setTimeout(()=>{child.kill();finish(Error('La generación de voz tardó demasiado'));},30000);
+    child.stdout.on('data',buffer=>{size+=buffer.length;if(size>4*1024*1024){child.kill();finish(Error('El audio generado supera el límite'));return;}chunks.push(buffer);});
+    child.stderr.on('data',buffer=>{stderr+=String(buffer).slice(0,500);});
+    child.on('error',error=>finish(error));
+    child.on('close',code=>{if(code!==0||!size)finish(Error(stderr.slice(0,180)||'No se pudo generar audio'));else finish(null,Buffer.concat(chunks));});
+  });
+}
+function splitSpeech(text,maxLength=430){
+  const remaining=Array.from(text),chunks=[];
+  while(remaining.length>maxLength){
+    const preview=remaining.slice(0,maxLength).join(''),breaks=[...preview.matchAll(/[.!?;:]["'”’)]*\s+/g)];
+    let cut=0;
+    if(breaks.length){const match=breaks[breaks.length-1],end=match.index+match[0].trimEnd().length;cut=Array.from(preview.slice(0,end)).length;}
+    if(cut<maxLength*.55){const space=preview.lastIndexOf(' ');cut=space>maxLength*.55?Array.from(preview.slice(0,space)).length:maxLength;}
+    const part=remaining.splice(0,cut).join('').trim();if(part)chunks.push(part);
+    while(remaining.length&&/\s/.test(remaining[0]))remaining.shift();
+  }
+  const last=remaining.join('').trim();if(last)chunks.push(last);return chunks;
+}
+function enqueueSpeech(chat,text,preGenerate=false){
+  if(!connected||!participantIds.includes(chat.id))return;
+  const spoken=cleanSpeechText(text);if(!spoken)return;
+  for(const chunk of splitSpeech(spoken))speechQueue.push({chat,text:chunk,audioPromise:null});
+  pauseMic();if(speechIdInProgress===null)nextSpeech();
+}
+function prepareSpeech(item){
+  if(!item.audioPromise){
+    item.audioPromise=speechGeneration.then(()=>generateSpeech(item.chat,item.text));
+    speechGeneration=item.audioPromise.catch(()=>{});
+  }
+  return item.audioPromise;
+}
+function prefetchNextSpeech(){if(speechQueue.length)prepareSpeech(speechQueue[0]);}
+function nextSpeech(){
+  if(!connected||speechIdInProgress!==null)return;
+  const next=speechQueue.shift();if(!next){resumeMic();return;}
+  const id=++speechId;speechIdInProgress=id;
+  const {chat,text}=next;speechChatId=chat.id;notify();
+  if(!next.audioPromise)setActivity(`${chat.name} está preparando su voz`);
+  prepareSpeech(next).then(result=>{
+    if(speechIdInProgress!==id||!connected)return;
+    if(result?.error)throw result.error;
+    setActivity(`${chat.name} está hablando`);
+    send('speech',{type:'play',id,chatId:chat.id,audio:result.toString('base64'),pitch:chat.pitch});
+    prefetchNextSpeech();
+    speechTimer=setTimeout(()=>{if(speechIdInProgress===id){fail('La reproducción de voz tardó demasiado');finishSpeech(id);}},90000);
+  }).catch(error=>{if(speechIdInProgress!==id)return;fail(`Voz de ${chat.name}: ${error.message||error}`);finishSpeech(id);});
+}
+function finishSpeech(id){if(id!==speechIdInProgress)return;clearTimeout(speechTimer);speechIdInProgress=null;speechChatId='';if(connected){setActivity('En llamada');nextSpeech();}}
+function validateImages(images){
+  if(!Array.isArray(images)||images.length>4)throw Error('Adjunta como máximo 4 imágenes');
+  return images.map(image=>{
+    if(!image||!['image/png','image/jpeg','image/webp','image/gif'].includes(image.mimeType)||typeof image.data!=='string'||image.data.length>7*1024*1024)throw Error('Imagen no válida o demasiado grande');
+    return {type:'image',data:image.data,mimeType:image.mimeType};
+  });
+}
+function runPrivatePromptQueue(client){
+  const queue=privatePromptQueues.get(client.key);if(client.busy||!queue?.length)return;
+  const item=queue.shift();if(!queue.length)privatePromptQueues.delete(client.key);
+  appendMessage(client.chat,'you',item.text,item.source,item.images,undefined,item.id);
+  client.busy=true;client.activePromptMessageId=item.id;client.lastText='';client.turnError='';client.activity='Pensando';errorText='';notify();
+  command(client,'prompt',{message:item.text,...(item.images.length?{images:item.images}:{})}).then(result=>{
+    if(result?.disposition==='handled'){client.busy=false;client.activePromptMessageId='';client.activity='Listo';notify();resumeMic();runPrivatePromptQueue(client);}
+  }).catch(error=>{client.busy=false;client.activePromptMessageId='';client.activity='Error';fail(`${client.chat.name}: ${error.message}`);notify();resumeMic();runPrivatePromptQueue(client);});
+}
+async function prompt(chatId,text,source='text',rawImages=[]){
+  const chat=chatById(chatId);if(!chat)throw Error('Chat no encontrado');
+  text=String(text||'').trim();const images=validateImages(rawImages);if((!text&&!images.length)||text.length>20000)throw Error('Mensaje vacío o demasiado largo');
+  if(!text)text='¿Qué aparece en esta imagen?';
+  const client=await ensurePi(chat);if(connected&&participantIds.includes(chat.id))pauseMic();
+  const queue=privatePromptQueues.get(client.key)||[];queue.push({id:randomUUID(),text,source,images});privatePromptQueues.set(client.key,queue);notify();runPrivatePromptQueue(client);
+}
+const mentionFor = chat => chat.name.replace(/\s+/g,'-');
+function mentionedAgents(group,text){
+  return group.memberIds.filter(id=>{
+    const chat=chatById(id);if(!chat)return false;
+    const escaped=mentionFor(chat).replace(/[.*+?^${}()|[\]\\]/g,'\\$&').replace(/í/g,'[íi]');
+    return new RegExp(`@${escaped}(?![\\p{L}\\p{N}_-])`,'iu').test(text);
+  });
+}
+function runGroupPromptQueue(client){
+  const queue=groupPromptQueues.get(client.key);if(client.busy||!queue?.length)return;
+  const item=queue.shift();if(!queue.length)groupPromptQueues.delete(client.key);
+  const group=groupById(item.groupId);if(!group)return;
+  let messageIndex=group.messages.findIndex(message=>message.id===item.messageId);
+  if(messageIndex<0){const pending=pendingGroupMessages.get(item.messageId);if(!pending)return;appendGroupMessage(group,'you',pending.text,null,pending.source,pending.images,item.messageId);pendingGroupMessages.delete(item.messageId);messageIndex=group.messages.findIndex(message=>message.id===item.messageId);}
+  const cursor=group.cursors[client.chat.id]||0;
+  const transcript=group.messages.map((message,index)=>({message,index})).slice(cursor).filter(({message,index})=>message.who!=='you'||index<=messageIndex).map(({message})=>`${message.name}: ${message.text}`).join('\n');
+  group.cursors[client.chat.id]=messageIndex+1;persist();
+  const prompt=`[TalkToPi grupo: ${group.name}]\nTodos los participantes pueden leer estos mensajes. La mención @everyone dirige el mensaje a todos los agentes. Responde como ${client.chat.name} al último mensaje dirigido a ti, teniendo en cuenta todo lo dicho.\n${transcript}`;
+  client.busy=true;client.activePromptMessageId=item.messageId;client.lastText='';client.turnError='';client.activity='Pensando';notify();
+  command(client,'prompt',{message:prompt,...(item.images.length?{images:item.images}:{})}).then(result=>{
+    if(result?.disposition==='handled'){client.busy=false;client.activePromptMessageId='';client.activity='Listo';notify();resumeMic();runGroupPromptQueue(client);}
+  }).catch(error=>{
+    client.busy=false;client.activePromptMessageId='';client.activity='Error';fail(`${client.chat.name}: ${error.message}`);notify();resumeMic();runGroupPromptQueue(client);
+  });
+}
+async function groupPrompt(groupId,text,source='text',rawImages=[],targetedIds=null){
+  const group=groupById(groupId);if(!group)throw Error('Grupo no encontrado');
+  text=String(text||'').trim();const images=validateImages(rawImages);if((!text&&!images.length)||text.length>20000)throw Error('Mensaje vacío o demasiado largo');if(!text)text='¿Qué aparece en esta imagen?';
+  const everyoneMentioned=/(?:^|\s)@everyone(?![\p{L}\p{N}_-])/iu.test(text);
+  const mentioned=everyoneMentioned?group.memberIds:mentionedAgents(group,text);
+  if(!everyoneMentioned&&!mentioned.length&&/@[\p{L}]/u.test(text))throw Error('La @mención no pertenece a este grupo');
+  const targets=mentioned.length?mentioned:targetedIds?targetedIds.filter(id=>group.memberIds.includes(id)):[group.memberIds.find(id=>!clients.get(`${group.id}:${id}`)?.busy)||group.memberIds[0]];
+  if(!targets.length||!targets[0])throw Error('El grupo no tiene agentes');
+  const agents=targets.map(chatById);
+  const sessions=await Promise.all(agents.map(agent=>ensurePi(agent,group)));
+  if(connected&&activeGroupId===group.id)pauseMic();
+  const messageId=randomUUID();pendingGroupMessages.set(messageId,{text,source,images});errorText='';
+  sessions.forEach(client=>{
+    const queue=groupPromptQueues.get(client.key)||[];queue.push({groupId:group.id,messageId,images});groupPromptQueues.set(client.key,queue);
+  });
+  notify();sessions.forEach(runGroupPromptQueue);
+}
+function voiceTarget(text){
+  const byLongestName=[...participantIds].sort((a,b)=>(chatById(b)?.name.length||0)-(chatById(a)?.name.length||0));
+  for(const id of byLongestName){const chat=chatById(id);if(!chat)continue;
+    const escaped=chat.name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&').replace(/í/g,'[íi]');
+    const match=text.match(new RegExp('^(?:(?:oye|hola|hey|eh)\\s+)?'+escaped+'(?:\\s*[,.:;!?-]\\s*|\\s+)(.+)$','iu'));
+    if(match?.[1]?.trim())return {chatIds:deafenedIds.includes(id)?[]:[id],text:match[1].trim(),mentioned:true};
+  }
+  const group=groupById(activeGroupId);
+  const listening=participantIds.filter(id=>!deafenedIds.includes(id));
+  if(group)return {chatIds:listening.filter(id=>group.memberIds.includes(id)),text};
+  return {chatIds:listening,text};
+}
+function startWorker(){return new Promise((resolve,reject)=>{
+  const child=spawn(python(),['-u',whisperFile('worker.py')],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_WHISPER_MODEL:whisperModel,...(inputDevice===null?{}:{TALKTOPI_INPUT_DEVICE:String(inputDevice)})},stdio:['pipe','pipe','pipe']});worker=child;
+  let ready=false;const timer=setTimeout(()=>{if(!ready){child.kill();reject(Error('Whisper no terminó de cargar en 3 minutos'));}},180000);
+  child.on('error',e=>{clearTimeout(timer);if(!ready){ready=true;reject(Error(`Python: ${e.message}`));}else fail(`Python: ${e.message}`);});
+  child.on('exit',code=>{clearTimeout(timer);if(!ready){ready=true;reject(Error(`Whisper se cerró (${code})`));}if(worker===child){worker=null;workerReady=false;if(connected)fail(`Whisper se cerró (${code})`);notify();}});
+  child.stderr.on('data',b=>{const s=String(b).trim();if(s)send('diagnostic',`Whisper: ${s.slice(0,300)}`);});
+  parseLines(child.stdout,r=>{
+    if(r.type==='error'){fail(r.message);if(!ready){ready=true;clearTimeout(timer);reject(Error(r.message));}return;}
+    if(r.type==='devices'){inputDevices=r.items;notify();}
+    if(r.type==='ready'){workerReady=true;if(!ready){ready=true;clearTimeout(timer);resolve();}notify();}
+    if(r.type==='level'){level=r.rms;send('level',level);}
+    if(r.type==='transcript'&&connected&&!muted&&!speechActive()){
+      const target=voiceTarget(r.text);
+      if(target.chatIds.length){
+        const group=groupById(activeGroupId);
+        if(group){const voiceText=target.mentioned?`@${mentionFor(chatById(target.chatIds[0]))} ${target.text}`:target.text;groupPrompt(group.id,voiceText,'voice',[],target.chatIds).catch(e=>fail(e.message));}
+        else Promise.all(target.chatIds.map(id=>prompt(id,target.text,'voice'))).catch(e=>fail(e.message));
+      }
+    }
+  });
+});}
+function endCall(){
+  generation++;dialing=false;connected=false;activeGroupId='';participantIds=[];focusedId='';deafenedIds=[];stopSpeech();workerCommand('stop');
+  if(worker){const old=worker;worker=null;workerReady=false;setTimeout(()=>{if(old.exitCode===null)old.kill();},1500).unref();}
+  activity='Listo';notify();
+}
+function removeParticipant(id){
+  if(!participantIds.includes(id))return;
+  if(speechChatId===id)stopSpeech();
+  for(let i=speechQueue.length-1;i>=0;i--)if(speechQueue[i].chat.id===id)speechQueue.splice(i,1);
+  participantIds=participantIds.filter(item=>item!==id);deafenedIds=deafenedIds.filter(item=>item!==id);
+  if(focusedId===id)focusedId=participantIds[0]||'';
+  if(!participantIds.length)endCall();else notify();
+}
+async function join(){
+  if(connected||dialing)return status();
+  const token=++generation;dialing=true;errorText='';setActivity('Llamando…');
+  try{
+    const group=groupById(selectedId);
+    const members=group?group.memberIds.map(chatById):[chatById(selectedId)];
+    if(members.some(c=>!c))throw Error('No se encontraron los agentes de la llamada');
+    await Promise.all(members.map(c=>ensurePi(c,group)));if(token!==generation)return status();
+    await startWorker();if(token!==generation)return status();
+    const first=members[0];participantIds=[first.id];focusedId=first.id;activeGroupId=group?.id||'';connected=true;dialing=false;
+    if(muted)pauseMic();setActivity('En llamada');
+    const greeting=casualGreeting();
+    if(group)appendGroupMessage(group,'pi',greeting,first,'greeting');
+    else appendMessage(first,'pi',greeting,'greeting');
+    enqueueSpeech(first,greeting,true);
+    notify();
+    for(const member of members.slice(1)){
+      await new Promise(resolve=>setTimeout(resolve,700));
+      if(token!==generation||!connected)return status();
+      participantIds.push(member.id);notify();
+      if(group){const greeting=casualGreeting();appendGroupMessage(group,'pi',greeting,member,'greeting');enqueueSpeech(member,greeting,true);}
+    }
+    return status();
+  }catch(e){if(token!==generation)return status();endCall();fail(e.message);throw e;}
+}
+async function invite(chatId){
+  if(!connected)throw Error('Primero inicia una llamada');
+  const chat=chatById(chatId);if(!chat)throw Error('Contacto no encontrado');
+  if(participantIds.includes(chatId))return status();
+  await ensurePi(chat);if(!connected||participantIds.includes(chatId))return status();
+  participantIds.push(chatId);focusedId=chatId;
+  let group=groupById(activeGroupId);
+  if(!group)group=createGroup();
+  else {
+    if(!group.memberIds.includes(chatId)){
+      group.memberIds.push(chatId);group.sessionIds[chatId]=randomUUID();
+      group.name=`Grupo · ${group.memberIds.map(id=>chatById(id)?.name).filter(Boolean).join(', ')}`;
+    }
+    selectedId=group.id;persist();notify();
+  }
+  const greeting=casualGreeting();
+  appendGroupMessage(group,'pi',greeting,chat,'greeting');
+  enqueueSpeech(chat,greeting,true);
+  return status();
+}
+function deleteChat(chatId){
+  const chat=chatById(chatId);if(!chat)throw Error('Agente no encontrado');
+  if(participantIds.includes(chatId))removeParticipant(chatId);
+  for(const [key,client] of clients)if(client.chat.id===chatId){clients.delete(key);for(const pending of client.pending.values()){clearTimeout(pending.timer);pending.reject(Error('Chat eliminado'));}client.pending.clear();client.child.kill();}
+  chats=chats.filter(item=>item.id!==chatId);
+  groups=groups.filter(group=>{group.memberIds=group.memberIds.filter(id=>id!==chatId);delete group.sessionIds[chatId];delete group.cursors[chatId];return group.memberIds.length>0;});
+  if(selectedId===chatId||!chatById(selectedId)&&!groupById(selectedId))selectedId=chats[0]?.id||groups[0]?.id||'';
+  persist();notify();return status();
+}
+function createChat(){
+  const current=chatById(selectedId)||chatById(groupById(selectedId)?.memberIds[0]);const profile=newProfile();
+  const chat={id:randomUUID(),sessionId:randomUUID(),project:current?.project||'',messages:[],color:randomAgentColor(new Set(chats.map(item=>item.color))),...profile};
+  chats.push(chat);selectedId=chat.id;persist();notify();return status();
+}
+const knownPiProviders=[['openai-codex','OpenAI Codex'],['openai','OpenAI API'],['anthropic','Anthropic'],['github-copilot','GitHub Copilot'],['google','Google Gemini'],['openrouter','OpenRouter'],['mistral','Mistral'],['deepseek','DeepSeek'],['xai','xAI'],['groq','Groq']];
+function runPi(args,timeout=15000){return new Promise((resolve,reject)=>{const invocation=piInvocation(args);const child=spawn(invocation.command,invocation.args,{env:invocation.env,windowsHide:true,stdio:['ignore','pipe','pipe']});let out='',err='';const timer=setTimeout(()=>{child.kill();reject(Error('Pi tardó demasiado en responder'));},timeout);child.stdout.on('data',chunk=>out+=String(chunk));child.stderr.on('data',chunk=>err+=String(chunk));child.on('error',error=>{clearTimeout(timer);reject(Error(`No se pudo iniciar Pi: ${error.message}`));});child.on('close',code=>{clearTimeout(timer);if(code!==0&&code!==1)return reject(Error(err.trim()||'Pi terminó con error'));resolve({out,err,code});});});}
+async function providerAuthStatus(){return Promise.all(knownPiProviders.map(async([provider,name])=>{try{const {out}=await runPi(['auth','check','--provider',provider,'--json']);const result=JSON.parse(out);return {provider,name,status:result.status==='ready'?'ready':result.status==='invalid'?'invalid':'not_ready'};}catch{return {provider,name,status:'unavailable'};}}));}
+async function listAvailableModels(){
+  const invocation=piInvocation(['--list-models']);
+  const child=spawn(invocation.command,invocation.args,{env:invocation.env,windowsHide:true,stdio:['ignore','pipe','pipe']});
+  return new Promise((resolve,reject)=>{let output='',error='';const timer=setTimeout(()=>child.kill(),30000);
+    child.stdout.on('data',chunk=>{output+=String(chunk);});child.stderr.on('data',chunk=>{error+=String(chunk);});
+    child.on('error',e=>{clearTimeout(timer);reject(Error(`Modelos de Pi: ${e.message}`));});
+    child.on('close',code=>{clearTimeout(timer);if(code!==0)return reject(Error(error.trim()||'Pi no pudo listar sus modelos'));const models=output.replace(/\x1b\[[0-9;]*m/g,'').split(/\r?\n/).map(line=>line.trim().split(/\s+/)).filter(parts=>parts.length>=2&&parts[0]!=='provider'&&/^[\w.-]+$/.test(parts[0])&&/^[\w./:-]+$/.test(parts[1])).map(([provider,id])=>({provider,id,label:`${provider}/${id}`}));resolve(models);});
+  });
+}
+function runExternal(command,args,timeout=30000){
+  return new Promise((resolve,reject)=>{
+    const child=spawn(command,args,{windowsHide:true,stdio:['ignore','pipe','pipe']});let stdout='',stderr='',settled=false;
+    const finish=(error,value)=>{if(settled)return;settled=true;clearTimeout(timer);error?reject(error):resolve(value);};
+    const timer=setTimeout(()=>{child.kill();finish(Error('La operación de Python tardó demasiado'));},timeout);
+    child.stdout.on('data',chunk=>{if(stdout.length<1000000)stdout+=String(chunk);});
+    child.stderr.on('data',chunk=>{if(stderr.length<10000)stderr+=String(chunk);});
+    child.on('error',error=>finish(error));
+    child.on('close',code=>code===0?finish(null,{stdout,stderr}):finish(Error(stderr.trim().slice(-1200)||`El comando terminó con código ${code}`)));
+  });
+}
+async function whisperRuntimeStatus(){
+  const command=python();
+  try{
+    const {stdout}=await runExternal(command,['-c',"import sys,numpy,sounddevice,faster_whisper,gtts,edge_tts; print(sys.version.split()[0])"]);
+    return {ready:true,python:command,version:stdout.trim(),message:'Python y las dependencias de voz están listas.'};
+  }catch(error){
+    const missingPython=String(error.message||error).includes('ENOENT')||String(error.message||error).includes('not recognized');
+    return {ready:false,pythonAvailable:!missingPython,python:command,version:'',message:missingPython?'No se encontró Python. Instala Python 3.10+ o configura TALKTOPI_PYTHON.':String(error.message||error).slice(0,500)};
+  }
+}
+async function setupWhisperRuntime(){
+  if(whisperSetupTask)return whisperSetupTask;
+  whisperSetupTask=(async()=>{
+    const current=await whisperRuntimeStatus();if(current.ready)return current;
+    const bootstrap=process.env.TALKTOPI_PYTHON||(process.platform==='win32'?'python':'python3');
+    const runtimeDir=path.join(app.getPath('userData'),'python-env');
+    const runtimePython=path.join(runtimeDir,process.platform==='win32'?'Scripts/python.exe':'bin/python');
+    try{
+      await runExternal(bootstrap,['-m','venv',runtimeDir],120000);
+      await runExternal(runtimePython,['-m','pip','install','--disable-pip-version-check','-r',whisperFile('requirements.txt')],600000);
+      const ready=await whisperRuntimeStatus();if(!ready.ready)throw Error(ready.message);return ready;
+    }catch(error){throw Error(`No se pudo preparar Whisper. Comprueba que Python 3.10+ esté instalado y que haya conexión a internet. ${String(error.message||error).slice(0,500)}`);}
+  })().finally(()=>{whisperSetupTask=null;});
+  return whisperSetupTask;
+}
+async function exportDataBackup(){
+  const result=await dialog.showSaveDialog(win,{title:'Exportar copia de TalkToPi',defaultPath:`TalkToPi-backup-${new Date().toISOString().slice(0,10)}.json`,filters:[{name:'Copia de TalkToPi',extensions:['json']}]});
+  if(result.canceled||!result.filePath)return {canceled:true};
+  fs.copyFileSync(dataFile(),result.filePath);return {ok:true,filePath:result.filePath};
+}
+async function importDataBackup(){
+  if(connected||dialing||[...clients.values()].some(client=>client.busy)||starting.size)throw Error('Sal de la llamada y espera a que terminen todos los agentes antes de restaurar una copia.');
+  const result=await dialog.showOpenDialog(win,{title:'Restaurar copia de TalkToPi',properties:['openFile'],filters:[{name:'Copia de TalkToPi',extensions:['json']}]});
+  if(result.canceled||!result.filePaths[0])return {canceled:true};
+  const answer=await dialog.showMessageBox(win,{type:'warning',buttons:['Cancelar','Crear copia actual y restaurar'],defaultId:0,cancelId:0,title:'Restaurar conversaciones',message:'Esto reemplazará los chats, grupos y ajustes guardados en este dispositivo.'});
+  if(answer.response!==1)return {canceled:true};
+  const imported=JSON.parse(fs.readFileSync(result.filePaths[0],'utf8'));
+  if(!imported||!Array.isArray(imported.chats)||imported.chats.some(chat=>!chat||typeof chat.id!=='string'||typeof chat.sessionId!=='string'||typeof chat.project!=='string'||!Array.isArray(chat.messages))||imported.groups!==undefined&&(!Array.isArray(imported.groups)||imported.groups.some(group=>!group||typeof group.id!=='string'||!Array.isArray(group.memberIds)||!Array.isArray(group.messages)||!group.sessionIds)))throw Error('El archivo no parece una copia válida de TalkToPi.');
+  const file=dataFile(),backup=file+`.before-restore-${Date.now()}`;if(fs.existsSync(file))fs.copyFileSync(file,backup);
+  for(const client of clients.values())client.child.kill();clients.clear();
+  const temporary=file+'.restore.tmp';fs.writeFileSync(temporary,JSON.stringify(imported),'utf8');fs.renameSync(temporary,file);loadData();persist();notify();
+  return {ok:true,backupPath:backup,chats:chats.length,groups:groups.length};
+}
+async function listInputs(){
+  const child=spawn(python(),[whisperFile('devices.py')],{windowsHide:true,stdio:['ignore','pipe','pipe']});
+  return new Promise((resolve,reject)=>{let output='',err='';const timer=setTimeout(()=>child.kill(),10000);
+    child.stdout.on('data',b=>{output+=String(b);});child.stderr.on('data',b=>{err+=String(b);});
+    child.on('error',e=>reject(Error(`Dispositivos: ${e.message}`)));
+    child.on('close',code=>{clearTimeout(timer);if(code!==0)return reject(Error(err.slice(0,300)||'No se pudieron listar micrófonos'));try{const data=JSON.parse(output);inputDevices=data.items;notify();resolve(data);}catch(e){reject(e);}});
+  });
+}
+function requestWindowClose(){
+  if(allowClose||!win)return;
+  const busyAgents=[...new Set([...clients.values()].filter(client=>client.busy).map(client=>client.chat.name))];
+  if(!busyAgents.length){allowClose=true;win.close();return;}
+  if(closePromptOpen)return;closePromptOpen=true;send('confirm-close',{agents:busyAgents});
+}
+function createWindow(){
+  win=new BrowserWindow({width:1120,height:760,minWidth:760,minHeight:560,frame:false,title:'TalkToPi',backgroundColor:'#111318',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+  allowClose=false;closePromptOpen=false;
+  win.on?.('close',event=>{if(allowClose)return;event.preventDefault();void requestWindowClose();});
+  win.webContents.on?.('before-input-event',(event,input)=>{
+    if(input.type!=='keyDown'||!(input.control||input.meta)||input.alt)return;
+    const zoom=win.webContents.getZoomLevel();
+    if(input.key==='+'||input.key==='Add'||input.code==='NumpadAdd'||input.code==='Equal'){event.preventDefault();win.webContents.setZoomLevel(Math.min(5,zoom+0.5));}
+    else if(input.key==='-'||input.key==='Subtract'||input.code==='NumpadSubtract'||input.code==='Minus'&&!input.shift){event.preventDefault();win.webContents.setZoomLevel(Math.max(-3,zoom-0.5));}
+    else if(input.key==='0'||input.code==='Digit0'||input.code==='Numpad0'){event.preventDefault();win.webContents.setZoomLevel(0);}
+  });
+  if(!app.isPackaged)win.loadURL('http://127.0.0.1:5173');else win.loadFile(path.join(__dirname,'../dist/index.html'));
+}
+app.whenReady().then(()=>{
+  loadData();
+  ipcMain.handle('talk:command',async (_event,action,data)=>{
+    switch(action){
+      case 'window:minimize':win?.minimize();return;
+      case 'window:maximize':if(win?.isMaximized())win.unmaximize();else win?.maximize();return;
+      case 'window:close':return requestWindowClose();
+      case 'window:cancel-close':closePromptOpen=false;return;
+      case 'window:confirm-close':allowClose=true;closePromptOpen=false;win?.close();return;
+      case 'status':return status();
+      case 'exportDataBackup':return exportDataBackup();
+      case 'importDataBackup':return importDataBackup();
+      case 'history':{const group=groupById(data?.id);if(group)return group.messages;const chat=chatById(data?.id);if(!chat)throw Error('Chat no encontrado');if(chat.legacy&&!chat.messages.length&&chat.project)await ensurePi(chat);return chat.messages;}
+      case 'createChat':return createChat();
+      case 'deleteChat':return deleteChat(data?.id);
+      case 'selectChat':if(!chatById(data?.id)&&!groupById(data?.id))throw Error('Chat no encontrado');selectedId=data.id;persist();notify();return status();
+      case 'renameGroup':{const group=groupById(data?.id);if(!group)throw Error('Grupo no encontrado');const name=String(data?.name||'').trim();if(!name||name.length>60)throw Error('El nombre debe tener entre 1 y 60 caracteres');group.name=name;persist();notify();return status();}
+      case 'setGroupIcon':{const group=groupById(data?.id);if(!group)throw Error('Grupo no encontrado');const icon=String(data?.icon||'');if(!['hash','users','bot','code','cpu','rocket','sparkles','heart','terminal','gamepad','palette','wrench'].includes(icon))throw Error('Icono de grupo no válido');group.icon=icon;persist();notify();return status();}
+      case 'setGroupColor':{const group=groupById(data?.id);if(!group)throw Error('Grupo no encontrado');const color=String(data?.color||'');if(!['#7056c8','#287f82','#3e69b5','#a44972','#b45d35','#668b3c','#397a9b','#9b4c4c','#8560a8','#9a7a2f'].includes(color))throw Error('Color de grupo no válido');group.color=color;persist();notify();return status();}
+      case 'setAgentRole':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');const role=String(data?.role||'').trim();if(role.length>300)throw Error('El rol no puede superar 300 caracteres');if([...clients.values()].some(client=>client.chat.id===chat.id&&client.busy)||participantIds.includes(chat.id)||[...starting.keys()].some(key=>key===chat.id||key.endsWith(`:${chat.id}`)))throw Error('Espera a que el agente termine y salga de la llamada para cambiar su rol');for(const [key,client] of clients)if(client.chat.id===chat.id){clients.delete(key);client.child.kill();}chat.role=role;persist();notify();return status();}
+      case 'chooseProject':{
+        const chat=chatById(data?.id||selectedId);if(!chat)throw Error('Chat no encontrado');
+        const canChange=()=>!dialing&&!(connected&&participantIds.includes(chat.id))&&![...starting.keys()].some(key=>key===chat.id||key.endsWith(`:${chat.id}`))&&![...clients.values()].some(client=>client.chat.id===chat.id&&client.busy);
+        if(!canChange())throw Error('Espera a que termine el agente y salga de la llamada para cambiar su proyecto');
+        const result=await dialog.showOpenDialog(win,{properties:['openDirectory']});
+        if(result.canceled||!result.filePaths[0]||result.filePaths[0]===chat.project)return status();
+        if(!canChange())throw Error('El agente empezó a trabajar o entró en una llamada; vuelve a intentarlo');
+        for(const client of clients.values())if(client.chat.id===chat.id){clients.delete(client.key);client.child.kill();}
+        chat.project=result.filePaths[0];
+        // La sesión heredada dependía del directorio anterior; las nuevas usan un
+        // directorio de sesiones común y pueden conservar su ID al mover el proyecto.
+        if(chat.legacy){chat.legacy=false;chat.sessionId=randomUUID();}
+        persist();notify();return status();
+      }
+      case 'prompt':return groupById(data?.chatId)?groupPrompt(data.chatId,data?.text,'text',data?.images):prompt(data?.chatId,data?.text,'text',data?.images);
+      case 'cancelQueuedPrompt':{const id=String(data?.id||'');if(!id)throw Error('Prompt no válido');for(const [key,queue] of privatePromptQueues){const next=queue.filter(item=>item.id!==id);if(next.length)privatePromptQueues.set(key,next);else privatePromptQueues.delete(key);}for(const [key,queue] of groupPromptQueues){const next=queue.filter(item=>item.messageId!==id);if(next.length)groupPromptQueues.set(key,next);else groupPromptQueues.delete(key);}if(![...groupPromptQueues.values()].some(queue=>queue.some(item=>item.messageId===id)))pendingGroupMessages.delete(id);notify();return status();}
+      case 'interrupt':return interrupt(data?.chatId,data?.agentId);
+      case 'join':return join();
+      case 'leave':endCall();return status();
+      case 'invite':return invite(data?.id);
+      case 'removeParticipant':removeParticipant(data?.id);return status();
+      case 'focusParticipant':if(!participantIds.includes(data?.id))throw Error('Este agente no está en la llamada');focusedId=data.id;notify();return status();
+      case 'toggleDeaf':if(!connected||!participantIds.includes(data?.id))throw Error('Este agente no está en la llamada');deafenedIds=deafenedIds.includes(data.id)?deafenedIds.filter(id=>id!==data.id):[...deafenedIds,data.id];notify();return status();
+      case 'inputs':return listInputs();
+      case 'inputDevice':{
+        const id=data?.id;if(id!==null&&(!Number.isInteger(id)||!inputDevices.some(d=>d.id===id)))throw Error('Micrófono no disponible');
+        inputDevice=id;persist();workerCommand({type:'device',id});notify();return status();
+      }
+      case 'voiceEngine':if(data?.engine!=='edge'&&data?.engine!=='google')throw Error('Motor de voz no válido');voiceEngine=data.engine;persist();notify();return status();
+      case 'whisperModel':{const model=data?.model;if(!['tiny','base','small','medium','large-v3'].includes(model))throw Error('Modelo Whisper no válido');whisperModel=model;persist();notify();return status();}
+      case 'availableModels':return listAvailableModels();
+      case 'providerAuthStatus':return providerAuthStatus();
+      case 'whisperRuntimeStatus':return whisperRuntimeStatus();
+      case 'setupWhisperRuntime':return setupWhisperRuntime();
+      case 'piLogin':{
+        if(process.platform!=='win32')throw Error('El inicio de sesión interactivo aún solo está disponible en Windows');
+        const invocation=piInvocation();
+        const command=invocation.command===process.execPath?`"${process.execPath}" "${invocation.args[0]}"`:`"${invocation.command}"`;
+        const envPrefix=invocation.command===process.execPath?`$env:ELECTRON_RUN_AS_NODE='1'; `:'';
+        const escaped=command.replace(/'/g,"''");
+        const terminal=spawn('powershell.exe',['-NoProfile','-Command',`${envPrefix}Start-Process -FilePath 'cmd.exe' -ArgumentList @('/k', '${escaped}')`],{windowsHide:true,stdio:'ignore',detached:true});
+        terminal.unref();return {ok:true};
+      }
+      case 'modelPreference':{const model=String(data?.model||'');if(model&&!model.includes('/'))throw Error('Modelo de Pi no válido');if([...clients.values()].some(client=>client.busy))throw Error('Espera a que terminen los agentes antes de cambiar el modelo');modelPreference=model;for(const [key,client] of clients){clients.delete(key);client.child.kill();}persist();notify();return status();}
+      case 'mute':muted=!!data?.muted;persist();if(muted)pauseMic();else resumeMic();notify();return status();
+      case 'toolApprovalResponse':return {ok:respondToolApproval(String(data?.id||''),!!data?.confirmed)};
+      case 'resources':return resourceUsage();
+      case 'playbackComplete':finishSpeech(data?.id);return status();
+      default:throw Error('Acción no permitida');
+    }
+  });
+  createWindow();app.on('activate',()=>{if(!BrowserWindow.getAllWindows().length)createWindow();});
+});
+app.on('before-quit',()=>{endCall();for(const client of clients.values()){client.child.stdin.end();client.child.kill();}});
+app.on('window-all-closed',()=>{if(process.platform!=='darwin')app.quit();});

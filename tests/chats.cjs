@@ -1,0 +1,219 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const vm = require('node:vm');
+const { EventEmitter } = require('node:events');
+const { PassThrough, Writable } = require('node:stream');
+
+function harness(userData,projectPaths=[]) {
+  let handler,activeWorker;
+  const commands=[],prompts=[],starts=[];
+  const ipcMain={handle:(name,callback)=>{if(name==='talk:command')handler=callback;}};
+  const app={getPath:()=>userData,getAppPath:()=>path.resolve(__dirname,'..'),isPackaged:false,whenReady:()=>Promise.resolve(),on:()=>{}};
+  class BrowserWindow {constructor(){this.webContents={send:(name,value)=>{if(name==='talk:speech'&&value.type==='play')queueMicrotask(()=>handler({},'playbackComplete',{id:value.id}));}};}loadURL(){}loadFile(){}isDestroyed(){return false;}}
+  function spawn(_exe,args,options){
+    commands.push(args);starts.push({args,cwd:options?.cwd});
+    const child=new EventEmitter();child.exitCode=null;child.killed=false;
+    child.stdout=new PassThrough();child.stderr=new PassThrough();
+    child.kill=()=>{if(child.exitCode!==null)return;child.killed=true;child.exitCode=0;child.emit('exit',0);};
+    if(args.some(a=>String(a).endsWith('tts_worker.py'))){
+      child.stdin=new Writable({write(buffer,_encoding,callback){const {id}=JSON.parse(String(buffer));queueMicrotask(()=>child.stdout.write(JSON.stringify({id,audio:Buffer.from('fake audio').toString('base64')})+'\n'));callback();}});
+      return child;
+    }
+    if(args.some(a=>String(a).endsWith('tts.py'))){
+      queueMicrotask(()=>{child.stdout.write(Buffer.from('fake audio'));child.emit('close',0);});
+      child.stdin=new Writable({write(_b,_e,cb){cb();}});
+      return child;
+    }
+    if(args.some(a=>String(a).endsWith('worker.py'))){
+      activeWorker=child;
+      child.stdin=new Writable({write(buffer,_encoding,callback){if(JSON.parse(String(buffer)).type==='stop')queueMicrotask(()=>child.kill());callback();}});
+      queueMicrotask(()=>child.stdout.write(JSON.stringify({type:'ready',model:'small',device:'fake mic'})+'\n'));
+      return child;
+    }
+    child.stdin=new Writable({write(buffer,_encoding,callback){
+      const record=JSON.parse(String(buffer));
+      const reply=(type,value)=>child.stdout.write(JSON.stringify(value)+'\n');
+      if(record.type==='get_state')queueMicrotask(()=>reply('state',{type:'response',id:record.id,success:true,data:{model:{provider:'openai-codex',id:'test-model'}}}));
+      if(record.type==='get_messages')queueMicrotask(()=>reply('messages',{type:'response',id:record.id,success:true,data:{messages:[]}}));
+      if(record.type==='prompt'){prompts.push({args,text:record.message});queueMicrotask(()=>{
+        reply('prompt',{type:'response',id:record.id,success:true,data:{disposition:'started'}});
+        reply('message',{type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Respuesta real de Pi'}]}});
+        reply('settled',{type:'agent_settled',aborted:false});
+      });}
+      callback();
+    }});
+    return child;
+  }
+  const source=fs.readFileSync(path.join(__dirname,'../electron/main.cjs'),'utf8');
+  vm.runInNewContext(source,{require:name=>name==='electron'?{app,BrowserWindow,ipcMain,dialog:{showOpenDialog:async()=>({canceled:false,filePaths:[projectPaths.shift()||process.cwd()]})}}:name==='node:child_process'?{spawn}:name==='./pi-runtime.cjs'?require('../electron/pi-runtime.cjs'):require(name),__dirname:path.join(__dirname,'../electron'),process,console,Buffer,setTimeout,clearTimeout,queueMicrotask});
+  return {ready:async()=>{for(let i=0;i<20&&!handler;i++)await new Promise(r=>setTimeout(r,0));assert.ok(handler);},invoke:(action,data)=>handler({},action,data),commands,prompts,starts,say:text=>activeWorker.stdout.write(JSON.stringify({type:'transcript',text})+'\n')};
+}
+
+test('chats aislados: ID de sesión y mensajes conservados al reiniciar, sin llamar',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-test-'));
+  try{
+    const otherProject=path.join(dir,'otro-proyecto');fs.mkdirSync(otherProject);
+    const first=harness(dir,[process.cwd(),otherProject]);await first.ready();
+    const starting=await first.invoke('status');
+    const initialChat=starting.chats[0];assert.ok(initialChat.sessionId);
+    await first.invoke('chooseProject',{id:initialChat.id});
+    await first.invoke('prompt',{chatId:initialChat.id,text:'Hola sin llamada'});
+    await new Promise(r=>setTimeout(r,30));
+    const messages=await first.invoke('history',{id:initialChat.id});
+    assert.equal(messages[0].text,'Hola sin llamada');
+    assert.equal(messages[1].text,'Respuesta real de Pi');
+    assert.equal((await first.invoke('status')).connected,false);
+    await first.invoke('chooseProject',{id:initialChat.id});
+    assert.equal((await first.invoke('status')).chats[0].project,otherProject);
+    assert.equal((await first.invoke('status')).chats[0].sessionId,initialChat.sessionId);
+    assert.equal((await first.invoke('history',{id:initialChat.id})).length,2);
+    await first.invoke('prompt',{chatId:initialChat.id,text:'Seguimos en otro proyecto'});
+    await new Promise(r=>setTimeout(r,20));
+    assert.ok(first.starts.some(s=>s.cwd===otherProject&&s.args.includes(initialChat.sessionId)));
+    const newState=await first.invoke('createChat');
+    const another=newState.chats.find(c=>c.id!==initialChat.id);
+    assert.ok(another);assert.notEqual(another.sessionId,initialChat.sessionId);
+    await first.invoke('prompt',{chatId:another.id,text:'Otro chat'});
+    await new Promise(r=>setTimeout(r,30));
+    assert.equal((await first.invoke('history',{id:initialChat.id})).length,4);
+    assert.equal((await first.invoke('history',{id:another.id}))[0].text,'Otro chat');
+    assert.ok(first.commands.some(args=>args.includes(initialChat.sessionId)));
+    assert.ok(first.commands.some(args=>args.includes(another.sessionId)&&args.includes('--session-dir')));
+    const second=harness(dir);await second.ready();
+    const restored=await second.invoke('status');
+    assert.equal(restored.chats.length,2);assert.equal(restored.selectedId,another.id);
+    assert.equal(restored.chats[0].sessionId,initialChat.sessionId);
+    assert.equal((await second.invoke('history',{id:initialChat.id}))[1].text,'Respuesta real de Pi');
+    assert.equal(restored.chats[0].project,otherProject);
+    assert.equal((await second.invoke('history',{id:another.id}))[0].text,'Otro chat');
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('el chat heredado cambia de proyecto sin borrar mensajes, con nueva sesión Pi',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-legacy-project-'));
+  try{
+    const oldProject=path.join(dir,'antes'),newProject=path.join(dir,'despues');
+    fs.mkdirSync(oldProject);fs.mkdirSync(newProject);
+    fs.writeFileSync(path.join(dir,'settings.json'),JSON.stringify({project:oldProject}));
+    const app=harness(dir,[newProject]);await app.ready();
+    const old=(await app.invoke('status')).chats[0];assert.equal(old.sessionId,'talktopi-primary');
+    await app.invoke('prompt',{chatId:old.id,text:'Mensaje antiguo'});
+    await new Promise(r=>setTimeout(r,20));
+    await app.invoke('chooseProject',{id:old.id});
+    const updated=(await app.invoke('status')).chats[0];
+    assert.equal(updated.project,newProject);assert.notEqual(updated.sessionId,old.sessionId);
+    assert.equal((await app.invoke('history',{id:old.id}))[0].text,'Mensaje antiguo');
+    await app.invoke('prompt',{chatId:old.id,text:'Mensaje nuevo'});
+    assert.ok(app.starts.some(s=>s.cwd===newProject&&s.args.includes(updated.sessionId)&&s.args.includes('--session-dir')));
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('perfiles guardados: voces distintas primero y tono único al reutilizarlas',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-voices-'));
+  try{
+    const app=harness(dir);await app.ready();
+    for(let i=1;i<8;i++)await app.invoke('createChat');
+    const firstEight=(await app.invoke('status')).chats;
+    assert.equal(new Set(firstEight.map(c=>c.voice)).size,8);
+    for(let i=8;i<20;i++)await app.invoke('createChat');
+    const chats=(await app.invoke('status')).chats;
+    assert.equal(chats.length,20);
+    assert.equal(new Set(chats.map(c=>c.name)).size,20);
+    assert.equal(new Set(chats.map(c=>`${c.voice}:${c.pitch}`)).size,20);
+    assert.equal(new Set(chats.map(c=>`${c.accent}:${c.pitch}`)).size,20);
+    assert.ok(chats.every(c=>c.pitch>=.96&&c.pitch<=1.04));
+    await assert.rejects(app.invoke('createChat'),/combinaciones de voz y tono/);
+    const restored=harness(dir);await restored.ready();
+    for(const chat of chats){
+      const saved=(await restored.invoke('status')).chats.find(c=>c.id===chat.id);
+      assert.deepEqual({name:saved.name,voice:saved.voice,pitch:saved.pitch,sessionId:saved.sessionId},{name:chat.name,voice:chat.voice,pitch:chat.pitch,sessionId:chat.sessionId});
+    }
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('una @mención con sufijo no despierta al agente de nombre parecido',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-mentions-'));
+  try{
+    const app=harness(dir);await app.ready();
+    const initial=(await app.invoke('status')).chats[0];
+    await app.invoke('chooseProject',{id:initial.id});
+    for(let i=1;i<10;i++)await app.invoke('createChat');
+    const contacts=(await app.invoke('status')).chats;
+    const numbered=contacts.find(c=>/ \d+$/.test(c.name));
+    assert.ok(numbered);
+    const base=contacts.find(c=>c.name===numbered.name.replace(/ \d+$/,''));
+    await app.invoke('selectChat',{id:base.id});await app.invoke('join');await app.invoke('invite',{id:numbered.id});
+    const group=(await app.invoke('status')).groups[0];
+    await app.invoke('prompt',{chatId:group.id,text:`@${numbered.name.replace(/ /g,'-')} prueba`});
+    await new Promise(r=>setTimeout(r,20));
+    assert.ok(app.prompts.some(p=>p.args.includes(group.sessionIds[numbered.id])));
+    assert.ok(!app.prompts.some(p=>p.args.includes(group.sessionIds[base.id])));
+    await app.invoke('leave');
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('llamada con dos agentes reales: invitar, dirigir voz y salir sin perder chats',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-call-'));
+  try{
+    const app=harness(dir);await app.ready();
+    const one=(await app.invoke('status')).chats[0];
+    await app.invoke('chooseProject',{id:one.id});
+    const two=(await app.invoke('createChat')).chats.find(c=>c.id!==one.id);
+    assert.ok(two);
+    await app.invoke('selectChat',{id:one.id});
+    await app.invoke('join');
+    assert.deepEqual(Array.from((await app.invoke('status')).participantIds),[one.id]);
+    await app.invoke('invite',{id:two.id});
+    assert.deepEqual(Array.from((await app.invoke('status')).participantIds),[one.id,two.id]);
+    const group=(await app.invoke('status')).groups[0];
+    assert.ok(group?.id);assert.equal((await app.invoke('status')).selectedId,group.id);
+    assert.notEqual(group.sessionIds[one.id],one.sessionId);
+    assert.notEqual(group.sessionIds[two.id],two.sessionId);
+    assert.notEqual(group.sessionIds[one.id],group.sessionIds[two.id]);
+    assert.ok(app.commands.some(args=>args.includes(one.sessionId)&&args.includes('--append-system-prompt')&&args.some(arg=>arg.includes(`te llamas ${one.name}`))));
+    assert.ok(app.commands.some(args=>args.includes(two.sessionId)&&args.some(arg=>arg.includes(`te llamas ${two.name}`))));
+    await app.invoke('focusParticipant',{id:two.id});
+    assert.equal((await app.invoke('status')).focusedId,two.id);
+    await new Promise(r=>setTimeout(r,20));
+    await app.invoke('toggleDeaf',{id:two.id});
+    assert.deepEqual(Array.from((await app.invoke('status')).deafenedIds),[two.id]);
+    app.say(`Oye ${two.name}, no deberías oírme`);
+    await new Promise(r=>setTimeout(r,10));
+    assert.ok(!(await app.invoke('history',{id:group.id})).some(m=>m.text.includes('no deberías oírme')));
+    await app.invoke('toggleDeaf',{id:two.id});
+    app.say(`Oye ${two.name}, instrucción por voz`);
+    await new Promise(r=>setTimeout(r,100));
+    assert.ok((await app.invoke('history',{id:group.id})).some(m=>m.text===`@${two.name} instrucción por voz`&&m.source==='voice'));
+    assert.ok(!(await app.invoke('history',{id:two.id})).some(m=>m.source==='voice'));
+    await app.invoke('prompt',{chatId:group.id,text:`@${one.name} Solo para el primero`});
+    await new Promise(r=>setTimeout(r,30));
+    assert.ok((await app.invoke('history',{id:group.id})).some(m=>m.text===`@${one.name} Solo para el primero`));
+    assert.ok(app.prompts.some(p=>p.args.includes(group.sessionIds[one.id])&&p.text.includes(`@${two.name} instrucción por voz`)));
+    assert.ok(!(await app.invoke('history',{id:one.id})).some(m=>m.text.includes('Solo para el primero')));
+    await assert.rejects(app.invoke('prompt',{chatId:group.id,text:'@Desconocido hola'}),/@mención/);
+    await app.invoke('removeParticipant',{id:two.id});
+    assert.deepEqual(Array.from((await app.invoke('status')).participantIds),[one.id]);
+    await app.invoke('leave');
+    assert.equal((await app.invoke('status')).connected,false);
+    assert.ok((await app.invoke('history',{id:group.id})).some(m=>m.name===one.name&&m.text==='Respuesta real de Pi'));
+    const otherProject=path.join(dir,'grupo-otro-proyecto');fs.mkdirSync(otherProject);
+    const again=harness(dir,[otherProject]);await again.ready();
+    assert.equal((await again.invoke('status')).groups[0].sessionIds[two.id],group.sessionIds[two.id]);
+    assert.ok((await again.invoke('history',{id:group.id})).some(m=>m.text===`@${one.name} Solo para el primero`));
+    await again.invoke('prompt',{chatId:group.id,text:`@${two.name} Seguimos por chat sin llamar`});
+    await new Promise(r=>setTimeout(r,20));
+    assert.equal((await again.invoke('status')).connected,false);
+    assert.ok(again.prompts.some(p=>p.args.includes(group.sessionIds[two.id])&&p.text.includes(`@${one.name} Solo para el primero`)));
+    await again.invoke('chooseProject',{id:two.id});
+    assert.equal((await again.invoke('status')).chats.find(c=>c.id===two.id).project,otherProject);
+    await again.invoke('prompt',{chatId:group.id,text:`@${two.name} Ahora desde otra carpeta`});
+    assert.ok(again.starts.some(s=>s.cwd===otherProject&&s.args.includes(group.sessionIds[two.id])));
+    await again.invoke('join');
+    await assert.rejects(again.invoke('chooseProject',{id:two.id}),/salga de la llamada/);
+    assert.deepEqual(Array.from((await again.invoke('status')).participantIds),[one.id,two.id]);
+    await again.invoke('leave');
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
