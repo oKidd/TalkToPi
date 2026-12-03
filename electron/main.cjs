@@ -455,7 +455,6 @@ async function invite(chatId){
   else {
     if(!group.memberIds.includes(chatId)){
       group.memberIds.push(chatId);group.sessionIds[chatId]=randomUUID();
-      group.name=`Grupo · ${group.memberIds.map(id=>chatById(id)?.name).filter(Boolean).join(', ')}`;
     }
     selectedId=group.id;persist();notify();
   }
