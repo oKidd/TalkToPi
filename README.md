@@ -4,7 +4,7 @@ App de escritorio para tener chats privados y llamadas de voz con agentes Pi en 
 
 ## Ejecutar
 
-Para desarrollar: Node.js 22.19 o superior, Python 3.10–3.12, micrófono e internet. Pi CLI se incluye como dependencia y el instalador de Windows lo empaqueta con TalkToPi; no hace falta instalar Pi por separado. En desarrollo puedes sobrescribirlo con `PI_EXE_PATH`.
+Para desarrollar: Node.js 22.19 o superior; Python 3.10–3.12 y Git son necesarios si quieres probar voz y Control de versiones en modo desarrollo. Pi CLI se incluye como dependencia. En desarrollo puedes sobrescribir Pi con `PI_EXE_PATH` y Python con `TALKTOPI_PYTHON`.
 
 ```sh
 npm install
@@ -13,7 +13,7 @@ python -m venv .venv
 npm run electron:dev
 ```
 
-En este equipo ya están instaladas las dependencias y descargado Faster Whisper `small`. En otro PC el modelo se descargará en la primera llamada. Opcional: `TALKTOPI_PYTHON` o `PI_EXE_PATH`. `npm run build` verifica TypeScript y genera la interfaz. `npm run dist:win` crea un instalador Windows NSIS en `release/` con Pi incluido.
+`npm run build` verifica TypeScript y genera la interfaz. `npm run dist:win` prepara automáticamente un Python portátil con las dependencias de voz y Git portátil, y crea el instalador Windows NSIS en `release/` con Pi incluido. La preparación necesita conexión a internet durante la compilación, pero no requiere tener Python ni Git instalados en el equipo de compilación. El instalador no necesita que el usuario instale esas herramientas.
 
 ## Chats y sesiones
 
@@ -34,7 +34,7 @@ En el **chat grupal**, `@Luna` dirige el mensaje a Luna; para nombres numerados 
 
 La transcripción usa Faster Whisper `small` local; el micrófono se pausa mientras un participante trabaja o habla para evitar eco. La detección inicial de voz se basa en un umbral de energía, por lo que el ruido ambiente puede producir falsos positivos. En «Dispositivos de audio» eliges el micrófono y la salida; la salida se usa para los sonidos y las voces.
 
-Cada chat conserva el nombre, voz española y pitch asignados al crearlo. Se distribuyen primero las 8 voces Edge Neural distintas; después se reutilizan solo con tonos suaves distintos (**0,96×, 0,98×, 1×, 1,02× y 1,04×**). Ni la pareja voz+pitch ni la pareja acento+pitch se repiten entre chats nuevos; al agotarse las combinaciones se muestra un aviso. Puedes cambiar el motor a Google gTTS, que solo ofrece variantes de acento, no voces de actores diferentes. El texto hablado se envía al servicio online elegido para sintetizar el audio. Se hablan hasta 450 caracteres de cada respuesta; el texto completo queda en el chat. La distribución actual del instalador está configurada para Windows x64. En el primer inicio, TalkToPi ofrece configurar Python y las dependencias de voz dentro de los datos del usuario; requiere Python 3.10+ instalado y conexión a internet, pero no permisos de administrador. Faster Whisper descarga el modelo elegido cuando se usa por primera vez.
+Cada chat conserva el nombre, voz española y pitch asignados al crearlo. Se distribuyen primero las 8 voces Edge Neural distintas; después se reutilizan solo con tonos suaves distintos (**0,96×, 0,98×, 1×, 1,02× y 1,04×**). Ni la pareja voz+pitch ni la pareja acento+pitch se repiten entre chats nuevos; al agotarse las combinaciones se muestra un aviso. Puedes cambiar el motor a Google gTTS, que solo ofrece variantes de acento, no voces de actores diferentes. El texto hablado se envía al servicio online elegido para sintetizar el audio. Se hablan hasta 450 caracteres de cada respuesta; el texto completo queda en el chat. La distribución actual del instalador está configurada para Windows x64. El instalador incluye Python y las dependencias de voz, y usa Git portátil para el panel de Control de versiones. No hace falta instalar estas herramientas ni tener permisos de administrador. Faster Whisper descarga el modelo elegido cuando se usa por primera vez, por lo que la primera transcripción requiere conexión a internet y espacio en disco. Las voces Edge/Google también necesitan conexión; para conversar se requiere además una cuenta de proveedor configurada en Pi. Iniciar un proyecto puede requerir sus herramientas de desarrollo propias (por ejemplo Node, Cargo o Go), que TalkToPi no instala.
 
 ## Copias de seguridad y configuración inicial
 

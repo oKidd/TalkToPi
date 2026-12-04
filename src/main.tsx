@@ -1,6 +1,8 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import ProjectTerminal from './ProjectTerminal';
+import AgentTerminal from './AgentTerminal';
 import './style.css';
 import './extra.css';
 import './window-bar.css';
@@ -9,6 +11,7 @@ import './dm.css';
 import './call-stage.css';
 import './multi-agent.css';
 import './project-controls.css';
+import './project-terminal.css';
 import './scrollbars.css';
 import './animations.css';
 import './details-sidebar.css';
@@ -43,4 +46,5 @@ if(bootSplash){
   window.addEventListener('talktopi-ready',()=>{ready=true;dismiss();},{once:true});
   window.setTimeout(()=>{ready=true;dismiss();},12000);
 }
-createRoot(document.getElementById('root')!).render(<React.StrictMode><AppErrorBoundary><App /></AppErrorBoundary></React.StrictMode>);
+const query=new URLSearchParams(window.location.search),projectTerminalId=query.get('project-terminal'),agentTerminalId=query.get('agent-terminal');
+createRoot(document.getElementById('root')!).render(<React.StrictMode><AppErrorBoundary>{projectTerminalId?<ProjectTerminal chatId={projectTerminalId}/>:agentTerminalId?<AgentTerminal chatId={agentTerminalId}/>:<App/>}</AppErrorBoundary></React.StrictMode>);

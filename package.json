@@ -11,8 +11,9 @@
     "build": "tsc -b && vite build",
     "electron:dev": "concurrently -k \"npm:dev\" \"wait-on http://127.0.0.1:5173 && electron .\"",
     "electron": "electron .",
-    "dist:win": "npm run build && electron-builder --win nsis",
-    "publish:win": "npm run build && electron-builder --win nsis --publish always",
+    "prepare:runtimes:win": "node scripts/prepare-windows-runtimes.cjs",
+    "dist:win": "npm run build && npm run prepare:runtimes:win && electron-builder --win nsis",
+    "publish:win": "npm run build && npm run prepare:runtimes:win && electron-builder --win nsis --publish always",
     "test": "node --test tests/*.cjs"
   },
   "dependencies": {
@@ -41,12 +42,23 @@
     "directories": {
       "output": "release"
     },
+    "extraResources": [
+      {
+        "from": "runtime-assets/win",
+        "to": "runtime",
+        "filter": [
+          "python/**",
+          "git/**"
+        ]
+      }
+    ],
     "files": [
       "dist/**",
       "electron/**",
       "whisper/**",
       "package.json",
-      "node_modules/**"
+      "node_modules/**",
+      "!node_modules/7zip-bin/**"
     ],
     "win": {
       "target": [
@@ -73,6 +85,7 @@
   "devDependencies": {
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
+    "7zip-bin": "^5.2.0",
     "electron": "^45.5.0",
     "electron-builder": "^26.18.0",
     "typescript": "~5.6.2"

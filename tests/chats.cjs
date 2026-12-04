@@ -7,9 +7,9 @@ const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 const { PassThrough, Writable } = require('node:stream');
 
-function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverModelReady=false,assignAllProjects=false) {
-  let handler,activeWorker,copiedText='';
-  const commands=[],prompts=[],starts=[],speechEvents=[];
+function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverModelReady=false,assignAllProjects=false,fetchType='text/html') {
+  let handler,activeWorker,copiedText='';const openedExternal=[];
+  const commands=[],prompts=[],starts=[],speechEvents=[],projectChildren=[];
   const ipcMain={handle:(name,callback)=>{if(name==='talk:command')handler=callback;}};
   const autoUpdater=new EventEmitter();Object.assign(autoUpdater,{checkForUpdates:async()=>{},downloadUpdate:async()=>{},quitAndInstall:()=>{}});
   const app={getPath:()=>userData,getAppPath:()=>path.resolve(__dirname,'..'),isPackaged:false,whenReady:()=>Promise.resolve(),on:()=>{}};
@@ -17,7 +17,7 @@ function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverMode
   function spawn(_exe,args,options){
     commands.push(args);starts.push({args,cwd:options?.cwd});
     const child=new EventEmitter();child.exitCode=null;child.killed=false;
-    child.stdout=new PassThrough();child.stderr=new PassThrough();
+    child.stdout=new PassThrough();child.stderr=new PassThrough();if(options?.shell)projectChildren.push(child);
     child.kill=()=>{if(child.exitCode!==null)return;child.killed=true;child.exitCode=0;child.emit('exit',0);};
     if(args.some(a=>String(a).endsWith('tts_worker.py'))){
       child.stdin=new Writable({write(buffer,_encoding,callback){const {id}=JSON.parse(String(buffer));queueMicrotask(()=>child.stdout.write(JSON.stringify({id,audio:Buffer.from('fake audio').toString('base64')})+'\n'));callback();}});
@@ -50,8 +50,8 @@ function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverMode
     return child;
   }
   const source=fs.readFileSync(path.join(__dirname,'../electron/main.cjs'),'utf8');
-  vm.runInNewContext(source,{require:name=>name==='electron'?{app,BrowserWindow,ipcMain,clipboard:{writeText:value=>{copiedText=value;}},dialog:{showOpenDialog:async()=>({canceled:false,filePaths:[projectPaths.shift()||process.cwd()]}),showMessageBox:async()=>({response:assignAllProjects?1:0})}}:name==='electron-updater'?{autoUpdater}:name==='node:child_process'?{spawn}:name==='./pi-runtime.cjs'?require('../electron/pi-runtime.cjs'):name==='./git-status.cjs'?require('../electron/git-status.cjs'):require(name),__dirname:path.join(__dirname,'../electron'),process,console,Buffer,setTimeout,clearTimeout,queueMicrotask});
-  return {ready:async()=>{for(let i=0;i<20&&!handler;i++)await new Promise(r=>setTimeout(r,0));assert.ok(handler);},invoke:(action,data)=>handler({},action,data),commands,prompts,starts,speechEvents,get copiedText(){return copiedText;},say:text=>activeWorker.stdout.write(JSON.stringify({type:'transcript',text})+'\n')};
+  vm.runInNewContext(source,{require:name=>name==='electron'?{app,BrowserWindow,ipcMain,clipboard:{writeText:value=>{copiedText=value;}},shell:{openExternal:async url=>{openedExternal.push(url);}},dialog:{showOpenDialog:async()=>({canceled:false,filePaths:[projectPaths.shift()||process.cwd()]}),showMessageBox:async()=>({response:assignAllProjects?1:0})}}:name==='electron-updater'?{autoUpdater}:name==='node:child_process'?{spawn}:name==='./pi-runtime.cjs'?require('../electron/pi-runtime.cjs'):name==='./git-status.cjs'?require('../electron/git-status.cjs'):require(name),__dirname:path.join(__dirname,'../electron'),process,console,Buffer,URL,AbortSignal,fetch:async()=>({ok:true,headers:{get:name=>name==='content-type'?fetchType:null},body:{cancel:async()=>{}},arrayBuffer:async()=>Buffer.from('avatar bytes')}),setTimeout,clearTimeout,queueMicrotask});
+  return {ready:async()=>{for(let i=0;i<20&&!handler;i++)await new Promise(r=>setTimeout(r,0));assert.ok(handler);},invoke:(action,data)=>handler({},action,data),commands,prompts,starts,speechEvents,projectChildren,get copiedText(){return copiedText;},openedExternal,say:text=>activeWorker.stdout.write(JSON.stringify({type:'transcript',text})+'\n')};
 }
 
 test('chats aislados: ID de sesión y mensajes conservados al reiniciar, sin llamar',async()=>{
@@ -97,6 +97,14 @@ test('chats aislados: ID de sesión y mensajes conservados al reiniciar, sin lla
 test('copiar mensaje conserva literalmente el formato Markdown',async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-copy-'));
   try{const app=harness(dir);await app.ready();const markdown='# Título\n\n- **Negrita**\n- `código`\n\n> cita';await app.invoke('copyText',{text:markdown});assert.equal(app.copiedText,markdown);}finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('los enlaces de imagen se convierten en previsualizaciones y el resto abre en navegador',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-links-'));
+  try{
+    const imageApp=harness(dir,[],false,false,false,'image/png');await imageApp.ready();const image=await imageApp.invoke('openMessageLink',{url:'https://example.test/picture'});assert.equal(image.type,'image');assert.equal(image.path,'https://example.test/picture');assert.match(image.src,/^data:image\/png;base64,/);
+    const pageApp=harness(dir);await pageApp.ready();const page=await pageApp.invoke('openMessageLink',{url:'https://example.test/article'});assert.equal(page.type,'external');assert.deepEqual(pageApp.openedExternal,['https://example.test/article']);
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
 test('crear grupo seleccionando agentes sin iniciar una llamada',async()=>{
@@ -172,8 +180,11 @@ test('asignar proyecto a todos detecta comando y permite iniciar y detener el se
     assert.ok(assigned.chats.every(chat=>chat.launchCommand==='npm run dev'));
     await app.invoke('startProjectServer',{id:second.id});
     assert.ok((await app.invoke('status')).runningProjectIds.includes(second.id));
+    assert.equal((await app.invoke('projectTerminalState',{id:second.id})).errorCount,0);app.projectChildren[0].stderr.write('npm error code ETEST: simulated failure\\n');await new Promise(resolve=>setImmediate(resolve));
+    const activeTerminal=await app.invoke('projectTerminalState',{id:second.id});assert.equal(activeTerminal.running,true);assert.equal(activeTerminal.errorCount,1);assert.ok(activeTerminal.logs.some(entry=>entry.text.includes('npm run dev')));
     await app.invoke('stopProjectServer',{id:second.id});
     assert.ok(!(await app.invoke('status')).runningProjectIds.includes(second.id));
+    const stoppedTerminal=await app.invoke('projectTerminalState',{id:second.id});assert.equal(stoppedTerminal.running,false);assert.ok(stoppedTerminal.logs.some(entry=>entry.text.includes('detención del proceso')));
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 

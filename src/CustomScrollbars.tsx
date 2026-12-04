@@ -18,6 +18,7 @@ export default function CustomScrollbars(){
   useEffect(()=>{
     const records=new Map<HTMLElement,Map<Axis,ScrollRecord>>();
     let scanFrame=0,positionFrame=0,nextId=0;
+    const pendingScrollTargets=new Set<HTMLElement>();
 
     function range(record:ScrollRecord){return record.axis==='vertical'?record.element.scrollHeight-record.element.clientHeight:record.element.scrollWidth-record.element.clientWidth;}
     function position(record:ScrollRecord){return record.axis==='vertical'?record.element.scrollTop:record.element.scrollLeft;}
@@ -57,7 +58,7 @@ export default function CustomScrollbars(){
       track.className=`custom-scrollbar-track ${axis}`;track.dataset.axis=axis;thumb.className='custom-scrollbar-thumb';thumb.tabIndex=0;thumb.setAttribute('role','scrollbar');thumb.setAttribute('aria-controls',id);thumb.setAttribute('aria-orientation',axis);thumb.setAttribute('aria-valuemin','0');thumb.setAttribute('aria-label',axis==='vertical'?'Desplazamiento vertical':'Desplazamiento horizontal');track.append(thumb);document.body.append(track);
       const record={element,axis,track,thumb,observer:null as unknown as ResizeObserver,hideTimer:null,dragging:null,onScroll:()=>{},onEnter:()=>{},onLeave:()=>{}} as ScrollRecord;
       record.observer=new ResizeObserver(()=>sync(record));
-      record.onScroll=()=>{sync(record);showWhileScrolling(record);};
+      record.onScroll=()=>{showWhileScrolling(record);};
       record.onEnter=()=>{sync(record);setVisible(record,true);};
       record.onLeave=event=>{if(record.track.contains(event.relatedTarget as Node)||record.dragging||record.thumb===document.activeElement)return;setVisible(record,false);};
       element.addEventListener('scroll',record.onScroll,{passive:true});element.addEventListener('pointerenter',record.onEnter);element.addEventListener('pointerleave',record.onLeave);
@@ -95,10 +96,10 @@ export default function CustomScrollbars(){
       }
     }
     const scheduleScan=()=>{if(scanFrame)return;scanFrame=requestAnimationFrame(()=>{scanFrame=0;scan();});};
-    const schedulePositionSync=()=>{if(positionFrame)return;positionFrame=requestAnimationFrame(()=>{positionFrame=0;for(const axes of records.values())for(const record of axes.values())sync(record);});};
+    const schedulePositionSync=(event:Event)=>{const target=event.target;if(target instanceof HTMLElement)pendingScrollTargets.add(target);if(positionFrame)return;positionFrame=requestAnimationFrame(()=>{positionFrame=0;const targets=[...pendingScrollTargets];pendingScrollTargets.clear();const syncAll=targets.length===0||targets.some(target=>target===document.body||target===document.documentElement);for(const axes of records.values())for(const record of axes.values())if(syncAll||targets.some(target=>target===record.element||target.contains(record.element)))sync(record);});};
     const mutation=new MutationObserver(scheduleScan);mutation.observe(document.body,{childList:true,subtree:true});
-    document.addEventListener('scroll',schedulePositionSync,true);window.addEventListener('resize',scheduleScan);scan();
-    return()=>{mutation.disconnect();document.removeEventListener('scroll',schedulePositionSync,true);window.removeEventListener('resize',scheduleScan);if(scanFrame)cancelAnimationFrame(scanFrame);if(positionFrame)cancelAnimationFrame(positionFrame);for(const axes of records.values())for(const record of axes.values())dispose(record);records.clear();};
+    document.addEventListener('scroll',schedulePositionSync,true);window.addEventListener('scroll',schedulePositionSync,{passive:true});window.addEventListener('resize',scheduleScan);scan();
+    return()=>{mutation.disconnect();document.removeEventListener('scroll',schedulePositionSync,true);window.removeEventListener('scroll',schedulePositionSync);window.removeEventListener('resize',scheduleScan);if(scanFrame)cancelAnimationFrame(scanFrame);if(positionFrame)cancelAnimationFrame(positionFrame);pendingScrollTargets.clear();for(const axes of records.values())for(const record of axes.values())dispose(record);records.clear();};
   },[]);
   return null;
 }

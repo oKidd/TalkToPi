@@ -4,9 +4,21 @@ const path = require('node:path');
 const { promisify } = require('node:util');
 const run = promisify(execFile);
 
+function gitRuntime(){
+  if(process.env.TALKTOPI_GIT_PATH)return {command:process.env.TALKTOPI_GIT_PATH,env:process.env};
+  const bundled=process.resourcesPath&&path.join(process.resourcesPath,'runtime','git','cmd','git.exe');
+  if(bundled&&fs.existsSync(bundled)){
+    const root=path.dirname(path.dirname(bundled));
+    const bin=path.join(root,'mingw64','bin');
+    return {command:bundled,env:{...process.env,PATH:[path.dirname(bundled),bin,process.env.PATH||''].join(path.delimiter),GIT_EXEC_PATH:path.join(root,'mingw64','libexec','git-core')}};
+  }
+  return {command:'git',env:process.env};
+}
+
 async function git(cwd, args, timeout = 8000) {
-  const { stdout } = await run('git', ['-C', cwd, ...args], {
-    encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024, timeout,
+  const runtime=gitRuntime();
+  const { stdout } = await run(runtime.command, ['-C', cwd, ...args], {
+    encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024, timeout, env:runtime.env,
   });
   return stdout;
 }

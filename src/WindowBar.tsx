@@ -1,14 +1,17 @@
-export default function WindowBar() {
+import { useLanguage } from './i18n';
+
+export default function WindowBar({title='TalkToPi'}:{title?:string}) {
+  const {t}=useLanguage();
   const control = (action: 'minimize' | 'maximize' | 'close') => {
     void window.talk.invoke(`window:${action}`).catch(console.error);
   };
 
   return <div className="window-bar" onDoubleClick={event => { if (!(event.target as HTMLElement).closest('button')) control('maximize'); }}>
     <div className="traffic-lights">
-      <button className="traffic close" type="button" aria-label="Cerrar ventana" title="Cerrar" onClick={() => control('close')} />
-      <button className="traffic minimize" type="button" aria-label="Minimizar ventana" title="Minimizar" onClick={() => control('minimize')} />
-      <button className="traffic maximize" type="button" aria-label="Maximizar o restaurar ventana" title="Maximizar / restaurar" onClick={() => control('maximize')} />
+      <button className="traffic close" type="button" aria-label={t('closeWindow')} title={t('close')} onClick={() => control('close')} />
+      <button className="traffic minimize" type="button" aria-label={t('minimizeWindow')} title={t('minimize')} onClick={() => control('minimize')} />
+      <button className="traffic maximize" type="button" aria-label={t('maximizeWindow')} title={t('maximizeRestore')} onClick={() => control('maximize')} />
     </div>
-    <span className="window-title">TalkToPi</span>
+    <span className="window-title">{title}</span>
   </div>;
 }
