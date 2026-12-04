@@ -16,7 +16,7 @@ const os = require('node:os');
 const { resolvePiInvocation } = require('./pi-runtime.cjs');
 const { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary } = require('./git-status.cjs');
 
-let win, worker, workerReady = false, workerModelReady=false, workerReadyTimer=null, connected = false, dialing = false, dialingTargetId='', muted = false, allowClose = false, closePromptOpen = false, alwaysAllowSensitiveActions = false;
+let win, worker, dictationWorker=null, dictationWorkerChatId='', workerReady = false, workerModelReady=false, workerReadyTimer=null, connected = false, dialing = false, dialingTargetId='', muted = false, allowClose = false, closePromptOpen = false, alwaysAllowSensitiveActions = false;
 let appUpdate={status:'idle',currentVersion:typeof app?.getVersion==='function'?app.getVersion():'',version:'',percent:0,error:''};
 let chats = [], groups = [], selectedId = '', activeGroupId = '', participantIds = [], focusedId = '', deafenedIds = [], inputDevice = null, inputDevices = [], notificationBadgeCount=0;
 let voiceEngine = 'edge', whisperModel = 'small', modelPreference = '', activity = 'Listo', errorText = '', level = 0, generation = 0, speechId = 0, speechTimer, speechChatId = '';
@@ -156,6 +156,7 @@ function projectFilePath(project,relative=''){
   return target;
 }
 function projectDirectory(chatId){const chat=chatById(chatId);if(!chat?.project)throw Error('Este chat no tiene una carpeta de proyecto');const root=path.resolve(chat.project);if(!fs.existsSync(root)||!fs.statSync(root).isDirectory())throw Error('La carpeta del proyecto ya no existe');return root;}
+function copyProjectTree(source,destination){const stat=fs.lstatSync(source);if(stat.isSymbolicLink())throw Error('No se permiten enlaces simbólicos en las operaciones de archivos');if(stat.isDirectory()){fs.mkdirSync(destination);for(const name of fs.readdirSync(source))copyProjectTree(path.join(source,name),path.join(destination,name));}else if(stat.isFile())fs.copyFileSync(source,destination);else throw Error('Tipo de archivo no compatible');}
 function openProjectTerminal(chatId){
   const chat=chatById(chatId);if(!chat)throw Error('Agente no encontrado');projectTerminalDismissed.delete(chatId);if(!projectTerminalLogs.has(chatId))projectTerminalLogs.set(chatId,[]);if(!projectTerminalErrorCounts.has(chatId))projectTerminalErrorCounts.set(chatId,0);const existing=projectTerminalWindows.get(chatId);if(existing&&!existing.isDestroyed()){existing.show();existing.focus();return true;}
   const terminal=new BrowserWindow({width:900,height:620,minWidth:760,minHeight:360,frame:false,title:path.basename(chat.project||'')||chat.name,transparent:true,backgroundColor:'#00000000',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});projectTerminalWindows.set(chatId,terminal);const round=()=>applyRoundedWindowShape(terminal);round();terminal.on?.('resize',round);terminal.on?.('maximize',round);terminal.on?.('unmaximize',round);terminal.on?.('closed',()=>{if(projectTerminalWindows.get(chatId)!==terminal)return;projectTerminalWindows.delete(chatId);projectTerminalDismissed.add(chatId);if(!projectServers.has(chatId)){clearProjectTerminalHistory(chatId);notify();}});
@@ -587,12 +588,16 @@ function voiceTarget(text){
   if(group)return {chatIds:listening.filter(id=>group.memberIds.includes(id)),text};
   return {chatIds:listening,text};
 }
-async function transcribeDictation(data){
-  const mime=String(data?.mimeType||'').split(';')[0].toLowerCase(),extensions={'audio/webm':'webm','audio/ogg':'ogg','audio/mp4':'m4a','audio/wav':'wav','audio/mpeg':'mp3','audio/mp3':'mp3'};if(!extensions[mime])throw Error(`Formato de audio no compatible: ${mime||'desconocido'}.`);
-  const encoded=String(data?.data||'');if(!encoded||encoded.length>24_000_000)throw Error('La grabación está vacía o supera el límite de tamaño.');const audio=Buffer.from(encoded,'base64');if(!audio.length||audio.length>18_000_000)throw Error('La grabación supera el límite de 18 MB.');
-  const audioPath=path.join(os.tmpdir(),`talktopi-dictation-${randomUUID()}.${extensions[mime]}`);await fs.promises.writeFile(audioPath,audio);
-  try{return await new Promise((resolve,reject)=>{const child=spawn(python(),['-u',whisperFile('dictation.py'),audioPath],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_WHISPER_MODEL:whisperModel},stdio:['ignore','pipe','pipe']});let stdout='',stderr='',settled=false;const finish=(error,value)=>{if(settled)return;settled=true;clearTimeout(timer);error?reject(error):resolve(value);};const timer=setTimeout(()=>{child.kill();finish(Error('La transcripción tardó demasiado.'))},180000);child.stdout.on('data',chunk=>{stdout+=String(chunk);if(stdout.length>1_000_000){child.kill();finish(Error('La respuesta de Whisper supera el límite.'));}});child.stderr.on('data',chunk=>{if(stderr.length<12000)stderr+=String(chunk);});child.on('error',error=>finish(Error(`No se pudo iniciar Whisper: ${error.message}`)));child.on('close',code=>{if(settled)return;let result;try{result=JSON.parse(stdout.trim());}catch{finish(Error(stderr.trim()||'Whisper devolvió una respuesta no válida.'));return;}if(code!==0||result.error){finish(Error(result.error||stderr.trim()||'Whisper no pudo transcribir el audio.'));return;}finish(null,String(result.text||''));});});}finally{await fs.promises.unlink(audioPath).catch(()=>{});}
+function startLiveDictation(chatId){
+  if(connected||dialing)throw Error('El dictado directo está disponible fuera de las llamadas.');
+  const workerChatId=String(chatId||'');if(dictationWorker){if(dictationWorkerChatId===workerChatId)return true;dictationWorker.kill();dictationWorker=null;}
+  const child=spawn(python(),['-u',whisperFile('dictation_worker.py')],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_WHISPER_MODEL:whisperModel,TALKTOPI_DICTATION_MODEL:'tiny',...(inputDevice===null?{}:{TALKTOPI_INPUT_DEVICE:String(inputDevice)})},stdio:['pipe','pipe','pipe']});dictationWorker=child;dictationWorkerChatId=workerChatId;
+  child.on('error',error=>send('dictation',{type:'error',chatId:workerChatId,message:`No se pudo iniciar Whisper: ${error.message}`}));
+  child.on('exit',code=>{if(dictationWorker===child){dictationWorker=null;dictationWorkerChatId='';send('dictation',{type:'stopped',chatId:workerChatId,code});}});
+  child.stderr.on('data',buffer=>{const text=String(buffer).trim();if(text)send('diagnostic',`Dictado Whisper: ${text.slice(0,500)}`);});
+  parseLines(child.stdout,event=>send('dictation',{...event,chatId:workerChatId}));return true;
 }
+function stopLiveDictation(chatId){if(!dictationWorker)return false;if(chatId&&String(chatId)!==dictationWorkerChatId)throw Error('El dictado pertenece a otra conversación.');if(dictationWorker.stdin.writable)dictationWorker.stdin.write(JSON.stringify({type:'stop'})+'\n');return true;}
 function startWorker(){return new Promise(resolve=>{
   workerReady=false;workerModelReady=false;
   const child=spawn(python(),['-u',whisperFile('worker.py')],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_WHISPER_MODEL:whisperModel,...(inputDevice===null?{}:{TALKTOPI_INPUT_DEVICE:String(inputDevice)})},stdio:['pipe','pipe','pipe']});worker=child;
@@ -947,6 +952,11 @@ app.whenReady().then(()=>{
       case 'projectImageRead':{const root=projectDirectory(data?.id),file=projectFilePath(root,data?.path),mime=({'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp','.bmp':'image/bmp','.avif':'image/avif'}[path.extname(file).toLowerCase()]);if(!mime)throw Error('Formato de imagen no compatible');const stat=fs.statSync(file);if(!stat.isFile()||stat.size>20_000_000)throw Error('La imagen supera el límite de 20 MB');return `data:${mime};base64,${fs.readFileSync(file).toString('base64')}`;}
       case 'projectFileWrite':{const root=projectDirectory(data?.id),file=projectFilePath(root,data?.path);if(fs.existsSync(file)&&!fs.statSync(file).isFile())throw Error('La ruta no es un archivo');const content=String(data?.content??'');if(Buffer.byteLength(content,'utf8')>2_000_000)throw Error('El archivo supera el límite de 2 MB');fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,content,'utf8');return true;}
       case 'projectFileImport':{const root=projectDirectory(data?.id),dir=projectFilePath(root,data?.path||''),files=Array.isArray(data?.files)?data.files:[];if(!fs.statSync(dir).isDirectory())throw Error('El destino no es una carpeta');if(files.length>30)throw Error('Puedes importar hasta 30 archivos a la vez');for(const item of files){const name=path.basename(String(item?.name||''));if(!name||name==='.'||name==='..')throw Error('Nombre de archivo no válido');const target=projectFilePath(root,path.relative(root,path.join(dir,name)));const bytes=Buffer.from(String(item?.data||''),'base64');if(bytes.length>20_000_000)throw Error(`${name} supera el límite de 20 MB`);fs.writeFileSync(target,bytes);}return true;}
+      case 'projectFileMkdir':{const root=projectDirectory(data?.id),dir=projectFilePath(root,data?.path),name=String(data?.name||'').trim();if(!name||name==='.'||name==='..'||/[\\/\\0]/.test(name))throw Error('Nombre de carpeta no válido');const target=projectFilePath(root,path.join(dir,name));fs.mkdirSync(target);return true;}
+      case 'projectFileRename':{const root=projectDirectory(data?.id),source=projectFilePath(root,data?.path),name=String(data?.name||'').trim();if(!data?.path||!name||name==='.'||name==='..'||/[\\/\\0]/.test(name))throw Error('Nombre no válido');const target=projectFilePath(root,path.join(path.dirname(source),name));if(source===target)return true;if(fs.existsSync(target))throw Error('Ya existe un archivo o carpeta con ese nombre');fs.renameSync(source,target);return path.relative(root,target).split(path.sep).join('/');}
+      case 'projectFileDelete':{const root=projectDirectory(data?.id),target=projectFilePath(root,data?.path);if(!data?.path||target===root)throw Error('No se puede eliminar la carpeta raíz del proyecto');fs.rmSync(target,{recursive:true,force:false});return true;}
+      case 'projectFileTransfer':{const root=projectDirectory(data?.id),source=projectFilePath(root,data?.source),destinationDir=projectFilePath(root,data?.destination);if(!data?.source||!fs.existsSync(source)||!fs.statSync(destinationDir).isDirectory())throw Error('No se encontró el elemento o la carpeta de destino');const destination=projectFilePath(root,path.join(destinationDir,path.basename(source)));if(destination===source)return true;if(fs.existsSync(destination))throw Error('Ya existe un elemento con ese nombre en el destino');if(fs.statSync(source).isDirectory()&&destination.startsWith(source+path.sep))throw Error('No puedes pegar una carpeta dentro de sí misma');if(data?.move)fs.renameSync(source,destination);else copyProjectTree(source,destination);return true;}
+      case 'projectFileReveal':{const root=projectDirectory(data?.id),target=projectFilePath(root,data?.path||'');if(!fs.existsSync(target))throw Error('El elemento ya no existe');if(fs.statSync(target).isDirectory())await shell.openPath(target);else shell.showItemInFolder(target);return true;}
       case 'setProjectLaunchCommand':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(projectServers.has(chat.id))throw Error('Detén el servidor antes de cambiar el comando');const command=String(data?.command||'').trim();if(command.length>500)throw Error('El comando no puede superar 500 caracteres');chat.launchCommand=command;persist();notify();return status();}
       case 'inferProjectLaunchCommand':return inferProjectLaunchCommand(data?.id);
       case 'startProjectServer':return startProjectServer(data?.id);
@@ -992,13 +1002,14 @@ app.whenReady().then(()=>{
       case 'retryPrompt':return retryPrompt(data?.chatId,data?.messageId);
       case 'cancelQueuedPrompt':{const id=String(data?.id||'');if(!id)throw Error('Prompt no válido');for(const [key,queue] of privatePromptQueues){const next=queue.filter(item=>item.id!==id);if(next.length)privatePromptQueues.set(key,next);else privatePromptQueues.delete(key);}for(const [key,queue] of groupPromptQueues){const next=queue.filter(item=>item.messageId!==id);if(next.length)groupPromptQueues.set(key,next);else groupPromptQueues.delete(key);}if(![...groupPromptQueues.values()].some(queue=>queue.some(item=>item.messageId===id)))pendingGroupMessages.delete(id);notify();return status();}
       case 'interrupt':return interrupt(data?.chatId,data?.agentId);
-      case 'join':return join();
+      case 'join':if(dictationWorker)throw Error('Detén el dictado antes de iniciar una llamada.');return join();
       case 'leave':endCall();return status();
       case 'invite':return invite(data?.id);
       case 'removeParticipant':removeParticipant(data?.id);return status();
       case 'focusParticipant':if(!participantIds.includes(data?.id))throw Error('Este agente no está en la llamada');focusedId=data.id;notify();return status();
       case 'toggleDeaf':if(!connected||!participantIds.includes(data?.id))throw Error('Este agente no está en la llamada');deafenedIds=deafenedIds.includes(data.id)?deafenedIds.filter(id=>id!==data.id):[...deafenedIds,data.id];notify();return status();
-      case 'transcribeDictation':return transcribeDictation(data);
+      case 'startLiveDictation':return startLiveDictation(data?.chatId);
+      case 'stopLiveDictation':return stopLiveDictation(data?.chatId);
       case 'inputs':return listInputs();
       case 'inputDevice':{
         const id=data?.id;if(id!==null&&(!Number.isInteger(id)||!inputDevices.some(d=>d.id===id)))throw Error('Micrófono no disponible');
@@ -1032,5 +1043,5 @@ app.whenReady().then(()=>{
   });
   createWindow();app.on('activate',()=>{if(!BrowserWindow.getAllWindows().length)createWindow();});
 });
-app.on('before-quit',()=>{endCall();for(const client of clients.values()){client.child.stdin.end();client.child.kill();}});
+app.on('before-quit',()=>{endCall();if(dictationWorker){dictationWorker.stdin.end();dictationWorker.kill();dictationWorker=null;}for(const client of clients.values()){client.child.stdin.end();client.child.kill();}});
 app.on('window-all-closed',()=>{if(process.platform!=='darwin')app.quit();});

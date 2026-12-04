@@ -10,6 +10,7 @@ type Props = {
   selfPhoto?:string;
   agentPhotos?:Record<string,string>;
   groupCall?:boolean;
+  showExpandButton?:boolean;
   callHeight:number;
   minCallHeight:number;
   onCallHeightChange:(height:number)=>void;
@@ -32,7 +33,7 @@ type Props = {
   onInvite:()=>void;
   onLeave:()=>void;
 };
-export default function CallStage({agents,selfName,selfColor,selfPhoto,agentPhotos={},groupCall=false,callHeight,minCallHeight,onCallHeightChange,focusedId,deafenedIds,speechChatId,activity,muted,level,agentVolumes,onSetAgentVolume,onToggleDeaf,focus,chatOpen=false,onFocus,onRemove,onMute,selfDeafened,onSelfDeaf,onInvite,onLeave}:Props){
+export default function CallStage({agents,selfName,selfColor,selfPhoto,agentPhotos={},groupCall=false,showExpandButton=true,callHeight,minCallHeight,onCallHeightChange,focusedId,deafenedIds,speechChatId,activity,muted,level,agentVolumes,onSetAgentVolume,onToggleDeaf,focus,chatOpen=false,onFocus,onRemove,onMute,selfDeafened,onSelfDeaf,onInvite,onLeave}:Props){
   const [contextMenu,setContextMenu]=useState<{id:string;x:number;y:number}|null>(null);
   const cardRefs=useRef(new Map<string,HTMLElement>());
   const previousRects=useRef(new Map<string,DOMRect>());
@@ -85,7 +86,7 @@ export default function CallStage({agents,selfName,selfColor,selfPhoto,agentPhot
       <button className={`private-control ${muted?'muted':''}`} onClick={onMute} title={muted?'Activar micrófono':'Silenciar micrófono'} aria-label={muted?'Activar micrófono':'Silenciar micrófono'}>{muted?<MicOff size={18}/>:<Mic size={18}/>}</button>
       <button className={`private-control ${selfDeafened?'muted':''}`} onClick={onSelfDeaf} title={selfDeafened?'Volver a escuchar voces':'Dejar de escuchar voces'} aria-label={selfDeafened?'Volver a escuchar voces':'Dejar de escuchar voces'}>{selfDeafened?<HeadphoneOff size={18}/>:<Headphones size={18}/>}</button>
       <button className="private-control" onClick={onInvite} title="Invitar otro agente" aria-label="Invitar otro agente"><UserPlus size={18}/></button>
-      {!focus&&<button className="private-control" onClick={()=>onFocus(true)} title="Ampliar llamada" aria-label="Ampliar llamada"><Maximize2 size={18}/></button>}
+      {!focus&&showExpandButton&&<button className="private-control" onClick={()=>onFocus(true)} title="Ampliar llamada" aria-label="Ampliar llamada"><Maximize2 size={18}/></button>}
       {focus&&<button className="private-control" onClick={()=>onFocus(false)} title="Reducir llamada" aria-label="Reducir llamada"><Minimize2 size={18}/></button>}
       <button className="private-control hangup" onClick={onLeave} title="Colgar" aria-label="Colgar"><Phone size={18} fill="currentColor"/></button>
     </div>
