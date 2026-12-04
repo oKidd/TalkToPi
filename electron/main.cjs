@@ -778,6 +778,17 @@ async function listInputs(){
     child.on('close',code=>{clearTimeout(timer);if(code!==0)return reject(Error(err.slice(0,300)||'No se pudieron listar micrófonos'));try{const data=JSON.parse(output);inputDevices=data.items;notify();resolve(data);}catch(e){reject(e);}});
   });
 }
+function applyRoundedWindowShape(){
+  if(process.platform!=='win32'||!win||win.isDestroyed?.()||typeof win.setShape!=='function')return;
+  const {width,height}=win.getContentBounds(),radius=Math.min(12,Math.floor(Math.min(width,height)/2));
+  if(win.isMaximized?.()||radius<1){win.setShape([{x:0,y:0,width,height}]);return;}
+  const rects=[{x:0,y:radius,width,height:Math.max(0,height-radius*2)}];
+  for(let row=0;row<radius;row++){
+    const offset=radius-Math.sqrt(radius*radius-(radius-row-.5)**2),inset=Math.max(0,Math.ceil(offset)),rowWidth=Math.max(0,width-inset*2);
+    rects.push({x:inset,y:row,width:rowWidth,height:1},{x:inset,y:height-1-row,width:rowWidth,height:1});
+  }
+  win.setShape(rects);
+}
 function requestWindowClose(){
   if(allowClose||!win)return;
   const busyAgents=[...new Set([...clients.values()].filter(client=>client.busy).map(client=>client.chat.name))];
@@ -787,6 +798,7 @@ function requestWindowClose(){
 function createWindow(){
   win=new BrowserWindow({width:1320,height:760,minWidth:760,minHeight:560,frame:false,title:'TalkToPi',transparent:true,backgroundColor:'#00000000',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
   allowClose=false;closePromptOpen=false;
+  applyRoundedWindowShape();win.on?.('resize',applyRoundedWindowShape);win.on?.('maximize',applyRoundedWindowShape);win.on?.('unmaximize',applyRoundedWindowShape);
   win.on?.('close',event=>{if(allowClose)return;event.preventDefault();void requestWindowClose();});
   win.webContents.on?.('before-input-event',(event,input)=>{
     if(input.type!=='keyDown'||!(input.control||input.meta)||input.alt)return;
