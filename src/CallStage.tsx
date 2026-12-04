@@ -7,6 +7,8 @@ type Props = {
   agents:Agent[];
   selfName:string;
   selfColor:string;
+  selfPhoto?:string;
+  agentPhotos?:Record<string,string>;
   groupCall?:boolean;
   callHeight:number;
   minCallHeight:number;
@@ -30,7 +32,7 @@ type Props = {
   onInvite:()=>void;
   onLeave:()=>void;
 };
-export default function CallStage({agents,selfName,selfColor,groupCall=false,callHeight,minCallHeight,onCallHeightChange,focusedId,deafenedIds,speechChatId,activity,muted,level,agentVolumes,onSetAgentVolume,onToggleDeaf,focus,chatOpen=false,onFocus,onRemove,onMute,selfDeafened,onSelfDeaf,onInvite,onLeave}:Props){
+export default function CallStage({agents,selfName,selfColor,selfPhoto,agentPhotos={},groupCall=false,callHeight,minCallHeight,onCallHeightChange,focusedId,deafenedIds,speechChatId,activity,muted,level,agentVolumes,onSetAgentVolume,onToggleDeaf,focus,chatOpen=false,onFocus,onRemove,onMute,selfDeafened,onSelfDeaf,onInvite,onLeave}:Props){
   const [contextMenu,setContextMenu]=useState<{id:string;x:number;y:number}|null>(null);
   const cardRefs=useRef(new Map<string,HTMLElement>());
   const previousRects=useRef(new Map<string,DOMRect>());
@@ -66,13 +68,13 @@ export default function CallStage({agents,selfName,selfColor,groupCall=false,cal
     <div className="private-call-stage-viewport" ref={stageViewport}><div className="private-call-content">
     <div className="private-call-grid" data-participants={Math.min(agents.length+1,6)}>
       {agents.map((agent,index)=><article key={agent.id} ref={node=>{if(node)cardRefs.current.set(agent.id,node);else cardRefs.current.delete(agent.id);}} onContextMenu={event=>{event.preventDefault();setContextMenu({id:agent.id,x:Math.min(event.clientX,window.innerWidth-238),y:Math.min(event.clientY,window.innerHeight-148)});}} className={`private-call-tile agent ${speechChatId===agent.id?'is-speaking':''} ${deafenedIds.includes(agent.id)?'deafened':''}`} style={{'--tile-color':agent.color||'#7254c8',viewTransitionName:`call-agent-${index}`} as React.CSSProperties}>
-        <div className="private-tile-select" aria-hidden="true"><div className="private-avatar agent-avatar" style={{backgroundColor:agent.color||'#7254c8'}}>{agent.name.trim().charAt(0).toUpperCase()}</div></div>
+        <div className="private-tile-select" aria-hidden="true"><div className="private-avatar agent-avatar" style={{backgroundColor:agent.color||'#7254c8',...(agentPhotos[agent.id]?{backgroundImage:`url("${agentPhotos[agent.id]}")`,backgroundSize:'cover',backgroundPosition:'center'}:{})}}>{!agentPhotos[agent.id]&&agent.name.trim().charAt(0).toUpperCase()}</div></div>
         <span className="private-tile-label">{agent.name} <small>· Pi</small></span>
         <span className="private-tile-state">{speechChatId===agent.id?'Hablando':agent.busy?(agent.activity&&agent.activity!=='Listo'?agent.activity:'Pensando'):deafenedIds.includes(agent.id)?'Ensordecido':'Escuchando'}</span>
         <span className="private-tile-model" title={agent.model}>{agent.model}</span>
       </article>)}
       <article ref={node=>{if(node)cardRefs.current.set('self',node);else cardRefs.current.delete('self');}} className={`private-call-tile self ${!muted&&level>.008?'is-speaking':''}`} style={{'--tile-color':selfColor,viewTransitionName:'call-self'} as React.CSSProperties}>
-        <div className="private-avatar self-avatar" style={{background:selfColor}}>{selfName.trim().charAt(0).toUpperCase()||'T'}</div><span className="private-tile-label">{selfName}</span>
+        <div className="private-avatar self-avatar" style={{backgroundColor:selfColor,...(selfPhoto?{backgroundImage:`url("${selfPhoto}")`,backgroundSize:'cover',backgroundPosition:'center'}:{})}}>{!selfPhoto&&(selfName.trim().charAt(0).toUpperCase()||'T')}</div><span className="private-tile-label">{selfName}</span>
         <span className="private-tile-state">{muted?'Micrófono silenciado':activity.includes('hablando')?'Micrófono en pausa':'En llamada'}</span>
         <span className="private-tile-mic">{muted?<MicOff size={15}/>:<Mic size={15}/>}</span>
       </article>

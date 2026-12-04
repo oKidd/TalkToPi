@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 const { PassThrough, Writable } = require('node:stream');
 
-function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverModelReady=false) {
+function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverModelReady=false,assignAllProjects=false) {
   let handler,activeWorker,copiedText='';
   const commands=[],prompts=[],starts=[],speechEvents=[];
   const ipcMain={handle:(name,callback)=>{if(name==='talk:command')handler=callback;}};
@@ -50,7 +50,7 @@ function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverMode
     return child;
   }
   const source=fs.readFileSync(path.join(__dirname,'../electron/main.cjs'),'utf8');
-  vm.runInNewContext(source,{require:name=>name==='electron'?{app,BrowserWindow,ipcMain,clipboard:{writeText:value=>{copiedText=value;}},dialog:{showOpenDialog:async()=>({canceled:false,filePaths:[projectPaths.shift()||process.cwd()]})}}:name==='electron-updater'?{autoUpdater}:name==='node:child_process'?{spawn}:name==='./pi-runtime.cjs'?require('../electron/pi-runtime.cjs'):name==='./git-status.cjs'?require('../electron/git-status.cjs'):require(name),__dirname:path.join(__dirname,'../electron'),process,console,Buffer,setTimeout,clearTimeout,queueMicrotask});
+  vm.runInNewContext(source,{require:name=>name==='electron'?{app,BrowserWindow,ipcMain,clipboard:{writeText:value=>{copiedText=value;}},dialog:{showOpenDialog:async()=>({canceled:false,filePaths:[projectPaths.shift()||process.cwd()]}),showMessageBox:async()=>({response:assignAllProjects?1:0})}}:name==='electron-updater'?{autoUpdater}:name==='node:child_process'?{spawn}:name==='./pi-runtime.cjs'?require('../electron/pi-runtime.cjs'):name==='./git-status.cjs'?require('../electron/git-status.cjs'):require(name),__dirname:path.join(__dirname,'../electron'),process,console,Buffer,setTimeout,clearTimeout,queueMicrotask});
   return {ready:async()=>{for(let i=0;i<20&&!handler;i++)await new Promise(r=>setTimeout(r,0));assert.ok(handler);},invoke:(action,data)=>handler({},action,data),commands,prompts,starts,speechEvents,get copiedText(){return copiedText;},say:text=>activeWorker.stdout.write(JSON.stringify({type:'transcript',text})+'\n')};
 }
 
@@ -157,6 +157,23 @@ test('perfiles guardados: voces distintas primero y tono único al reutilizarlas
       const saved=(await restored.invoke('status')).chats.find(c=>c.id===chat.id);
       assert.deepEqual({name:saved.name,voice:saved.voice,pitch:saved.pitch,sessionId:saved.sessionId},{name:chat.name,voice:chat.voice,pitch:chat.pitch,sessionId:chat.sessionId});
     }
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('asignar proyecto a todos detecta comando y permite iniciar y detener el servidor',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-project-server-'));
+  try{
+    const firstProject=path.join(dir,'first'),sharedProject=path.join(dir,'shared');fs.mkdirSync(firstProject);fs.mkdirSync(sharedProject);fs.writeFileSync(path.join(sharedProject,'package.json'),JSON.stringify({scripts:{dev:'vite'}}));
+    const app=harness(dir,[firstProject,sharedProject],false,false,true);await app.ready();
+    const first=(await app.invoke('status')).chats[0];await app.invoke('chooseProject',{id:first.id});
+    const second=(await app.invoke('createChat')).chats.find(chat=>chat.id!==first.id);assert.ok(second);
+    const assigned=await app.invoke('chooseProject',{id:second.id});
+    assert.ok(assigned.chats.every(chat=>chat.project===sharedProject));
+    assert.ok(assigned.chats.every(chat=>chat.launchCommand==='npm run dev'));
+    await app.invoke('startProjectServer',{id:second.id});
+    assert.ok((await app.invoke('status')).runningProjectIds.includes(second.id));
+    await app.invoke('stopProjectServer',{id:second.id});
+    assert.ok(!(await app.invoke('status')).runningProjectIds.includes(second.id));
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 

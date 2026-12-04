@@ -8,6 +8,7 @@ import './minimal.css';
 import './dm.css';
 import './call-stage.css';
 import './multi-agent.css';
+import './project-controls.css';
 import './scrollbars.css';
 import './animations.css';
 import './details-sidebar.css';
