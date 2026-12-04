@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 const { PassThrough, Writable } = require('node:stream');
 
-function harness(userData,projectPaths=[],workerNeverReady=false) {
+function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverModelReady=false) {
   let handler,activeWorker,copiedText='';
   const commands=[],prompts=[],starts=[],speechEvents=[];
   const ipcMain={handle:(name,callback)=>{if(name==='talk:command')handler=callback;}};
@@ -31,7 +31,7 @@ function harness(userData,projectPaths=[],workerNeverReady=false) {
     if(args.some(a=>String(a).endsWith('worker.py'))){
       activeWorker=child;
       child.stdin=new Writable({write(buffer,_encoding,callback){if(JSON.parse(String(buffer)).type==='stop')queueMicrotask(()=>child.kill());callback();}});
-      queueMicrotask(()=>child.stdout.write(JSON.stringify({type:'model_ready',model:'small'})+'\n'));
+      if(!workerNeverModelReady)queueMicrotask(()=>child.stdout.write(JSON.stringify({type:'model_ready',model:'small'})+'\n'));
       if(!workerNeverReady)queueMicrotask(()=>child.stdout.write(JSON.stringify({type:'ready',model:'small',device:'fake mic'})+'\n'));
       return child;
     }
@@ -177,10 +177,28 @@ test('una @mención con sufijo no despierta al agente de nombre parecido',async(
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
-test('la llamada conecta aunque el micrófono tarde en abrirse y no bloquea en Llamando',async()=>{
+test('el destino de una llamada grupal no cambia al seleccionar otro chat durante la conexión',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-call-target-'));
+  try{
+    const app=harness(dir);await app.ready();
+    const one=(await app.invoke('status')).chats[0];await app.invoke('chooseProject',{id:one.id});
+    const two=(await app.invoke('createChat')).chats.find(chat=>chat.id!==one.id);
+    await app.invoke('createGroup',{memberIds:[one.id,two.id],name:'Grupo de prueba'});
+    const group=(await app.invoke('status')).groups.find(item=>item.name==='Grupo de prueba');assert.ok(group);
+    const joining=app.invoke('join');
+    assert.equal((await app.invoke('status')).dialingTargetId,group.id);
+    await app.invoke('selectChat',{id:one.id});
+    assert.equal((await app.invoke('status')).dialingTargetId,group.id);
+    await joining;
+    assert.equal((await app.invoke('status')).activeGroupId,group.id);
+    await app.invoke('leave');
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('la llamada conecta sin esperar a Whisper ni a que el micrófono se abra',async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-call-mic-'));
   try{
-    const app=harness(dir,[],true);await app.ready();
+    const app=harness(dir,[],true,true);await app.ready();
     const chat=(await app.invoke('status')).chats[0];
     await app.invoke('chooseProject',{id:chat.id});
     const status=await app.invoke('join');
