@@ -8,7 +8,7 @@ const { EventEmitter } = require('node:events');
 const { PassThrough, Writable } = require('node:stream');
 
 function harness(userData,projectPaths=[]) {
-  let handler,activeWorker;
+  let handler,activeWorker,copiedText='';
   const commands=[],prompts=[],starts=[],speechEvents=[];
   const ipcMain={handle:(name,callback)=>{if(name==='talk:command')handler=callback;}};
   const autoUpdater=new EventEmitter();Object.assign(autoUpdater,{checkForUpdates:async()=>{},downloadUpdate:async()=>{},quitAndInstall:()=>{}});
@@ -49,8 +49,8 @@ function harness(userData,projectPaths=[]) {
     return child;
   }
   const source=fs.readFileSync(path.join(__dirname,'../electron/main.cjs'),'utf8');
-  vm.runInNewContext(source,{require:name=>name==='electron'?{app,BrowserWindow,ipcMain,dialog:{showOpenDialog:async()=>({canceled:false,filePaths:[projectPaths.shift()||process.cwd()]})}}:name==='electron-updater'?{autoUpdater}:name==='node:child_process'?{spawn}:name==='./pi-runtime.cjs'?require('../electron/pi-runtime.cjs'):name==='./git-status.cjs'?require('../electron/git-status.cjs'):require(name),__dirname:path.join(__dirname,'../electron'),process,console,Buffer,setTimeout,clearTimeout,queueMicrotask});
-  return {ready:async()=>{for(let i=0;i<20&&!handler;i++)await new Promise(r=>setTimeout(r,0));assert.ok(handler);},invoke:(action,data)=>handler({},action,data),commands,prompts,starts,speechEvents,say:text=>activeWorker.stdout.write(JSON.stringify({type:'transcript',text})+'\n')};
+  vm.runInNewContext(source,{require:name=>name==='electron'?{app,BrowserWindow,ipcMain,clipboard:{writeText:value=>{copiedText=value;}},dialog:{showOpenDialog:async()=>({canceled:false,filePaths:[projectPaths.shift()||process.cwd()]})}}:name==='electron-updater'?{autoUpdater}:name==='node:child_process'?{spawn}:name==='./pi-runtime.cjs'?require('../electron/pi-runtime.cjs'):name==='./git-status.cjs'?require('../electron/git-status.cjs'):require(name),__dirname:path.join(__dirname,'../electron'),process,console,Buffer,setTimeout,clearTimeout,queueMicrotask});
+  return {ready:async()=>{for(let i=0;i<20&&!handler;i++)await new Promise(r=>setTimeout(r,0));assert.ok(handler);},invoke:(action,data)=>handler({},action,data),commands,prompts,starts,speechEvents,get copiedText(){return copiedText;},say:text=>activeWorker.stdout.write(JSON.stringify({type:'transcript',text})+'\n')};
 }
 
 test('chats aislados: ID de sesión y mensajes conservados al reiniciar, sin llamar',async()=>{
@@ -91,6 +91,11 @@ test('chats aislados: ID de sesión y mensajes conservados al reiniciar, sin lla
     assert.equal(restored.chats[0].project,otherProject);
     assert.equal((await second.invoke('history',{id:another.id}))[0].text,'Otro chat');
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('copiar mensaje conserva literalmente el formato Markdown',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-copy-'));
+  try{const app=harness(dir);await app.ready();const markdown='# Título\n\n- **Negrita**\n- `código`\n\n> cita';await app.invoke('copyText',{text:markdown});assert.equal(app.copiedText,markdown);}finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
 test('crear grupo seleccionando agentes sin iniciar una llamada',async()=>{

@@ -17,7 +17,7 @@ type ScrollRecord = {
 export default function CustomScrollbars(){
   useEffect(()=>{
     const records=new Map<HTMLElement,Map<Axis,ScrollRecord>>();
-    let scanFrame=0,nextId=0;
+    let scanFrame=0,positionFrame=0,nextId=0;
 
     function range(record:ScrollRecord){return record.axis==='vertical'?record.element.scrollHeight-record.element.clientHeight:record.element.scrollWidth-record.element.clientWidth;}
     function position(record:ScrollRecord){return record.axis==='vertical'?record.element.scrollTop:record.element.scrollLeft;}
@@ -95,9 +95,10 @@ export default function CustomScrollbars(){
       }
     }
     const scheduleScan=()=>{if(scanFrame)return;scanFrame=requestAnimationFrame(()=>{scanFrame=0;scan();});};
+    const schedulePositionSync=()=>{if(positionFrame)return;positionFrame=requestAnimationFrame(()=>{positionFrame=0;for(const axes of records.values())for(const record of axes.values())sync(record);});};
     const mutation=new MutationObserver(scheduleScan);mutation.observe(document.body,{childList:true,subtree:true});
-    window.addEventListener('resize',scheduleScan);scan();
-    return()=>{mutation.disconnect();window.removeEventListener('resize',scheduleScan);if(scanFrame)cancelAnimationFrame(scanFrame);for(const axes of records.values())for(const record of axes.values())dispose(record);records.clear();};
+    document.addEventListener('scroll',schedulePositionSync,true);window.addEventListener('resize',scheduleScan);scan();
+    return()=>{mutation.disconnect();document.removeEventListener('scroll',schedulePositionSync,true);window.removeEventListener('resize',scheduleScan);if(scanFrame)cancelAnimationFrame(scanFrame);if(positionFrame)cancelAnimationFrame(positionFrame);for(const axes of records.values())for(const record of axes.values())dispose(record);records.clear();};
   },[]);
   return null;
 }

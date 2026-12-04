@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, clipboard } = require('electron');
 const autoUpdater=typeof app?.getVersion==='function'?require('electron-updater').autoUpdater:null;
 const { spawn } = require('node:child_process');
 const zlib = require('node:zlib');
@@ -759,6 +759,7 @@ app.whenReady().then(()=>{
       case 'gitAction':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)throw Error('Este agente todavía no tiene una carpeta de proyecto.');const result=await runGitAction(chat.project,String(data?.action||''),data||{});send('diagnostic',`Git · ${chat.name}: ${String(data?.action||'')}`);return result;}
       case 'gitDiff':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)throw Error('Este agente todavía no tiene una carpeta de proyecto.');return readGitDiff(chat.project,String(data?.path||''));}
       case 'gitGenerateCommitMessage':{const chat=chatById(data?.id);if(!chat)throw Error('Chat no encontrado');if(!chat.project)throw Error('Este chat todavía no tiene una carpeta de proyecto.');return generateGitCommitMessage(chat);}
+      case 'copyText':clipboard.writeText(String(data?.text??''));return true;
       case 'openImageLocation':{const value=String(data?.path||'').trim();if(!value||value.length>4096)throw Error('Ruta de imagen no válida');if(/^https?:\/\//i.test(value)){await shell.openExternal(value);return true;}let localPath;if(path.isAbsolute(value))localPath=value;else if(value.startsWith('file://'))localPath=fileURLToPath(value);else throw Error('Solo se pueden abrir rutas locales o enlaces HTTP/HTTPS');if(!fs.existsSync(localPath))throw Error('La ruta de la imagen ya no existe');shell.showItemInFolder(localPath);return true;}
       case 'chooseProject':{
         const chat=chatById(data?.id||selectedId);if(!chat)throw Error('Chat no encontrado');
