@@ -9,11 +9,11 @@ const { PassThrough, Writable } = require('node:stream');
 
 function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverModelReady=false,assignAllProjects=false,fetchType='text/html') {
   let handler,activeWorker,copiedText='';const openedExternal=[];
-  const commands=[],prompts=[],starts=[],speechEvents=[],projectChildren=[];
+  const commands=[],prompts=[],starts=[],speechEvents=[],projectChildren=[],windows=[];
   const ipcMain={handle:(name,callback)=>{if(name==='talk:command')handler=callback;}};
   const autoUpdater=new EventEmitter();Object.assign(autoUpdater,{checkForUpdates:async()=>{},downloadUpdate:async()=>{},quitAndInstall:()=>{}});
   const app={getPath:()=>userData,getAppPath:()=>path.resolve(__dirname,'..'),isPackaged:false,whenReady:()=>Promise.resolve(),on:()=>{}};
-  class BrowserWindow {constructor(){this.webContents={send:(name,value)=>{if(name==='talk:speech'&&value.type==='play'){speechEvents.push(value);queueMicrotask(()=>handler({},'playbackComplete',{id:value.id,simultaneous:!!value.simultaneous}));}},once:()=>{}};}loadURL(){}loadFile(){}isDestroyed(){return false;}}
+  class BrowserWindow extends EventEmitter {constructor(){super();this.destroyed=false;windows.push(this);this.webContents={send:(name,value)=>{if(name==='talk:speech'&&value.type==='play'){speechEvents.push(value);queueMicrotask(()=>handler({},'playbackComplete',{id:value.id,simultaneous:!!value.simultaneous}));}},once:()=>{}};}loadURL(){}loadFile(){}show(){}focus(){}close(){this.destroyed=true;this.emit('closed');}isDestroyed(){return this.destroyed;}}
   function spawn(_exe,args,options){
     commands.push(args);starts.push({args,cwd:options?.cwd});
     const child=new EventEmitter();child.exitCode=null;child.killed=false;
@@ -51,7 +51,7 @@ function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverMode
   }
   const source=fs.readFileSync(path.join(__dirname,'../electron/main.cjs'),'utf8');
   vm.runInNewContext(source,{require:name=>name==='electron'?{app,BrowserWindow,ipcMain,clipboard:{writeText:value=>{copiedText=value;}},shell:{openExternal:async url=>{openedExternal.push(url);}},dialog:{showOpenDialog:async()=>({canceled:false,filePaths:[projectPaths.shift()||process.cwd()]}),showMessageBox:async()=>({response:assignAllProjects?1:0})}}:name==='electron-updater'?{autoUpdater}:name==='node:child_process'?{spawn}:name==='./pi-runtime.cjs'?require('../electron/pi-runtime.cjs'):name==='./git-status.cjs'?require('../electron/git-status.cjs'):require(name),__dirname:path.join(__dirname,'../electron'),process,console,Buffer,URL,AbortSignal,fetch:async()=>({ok:true,headers:{get:name=>name==='content-type'?fetchType:null},body:{cancel:async()=>{}},arrayBuffer:async()=>Buffer.from('avatar bytes')}),setTimeout,clearTimeout,queueMicrotask});
-  return {ready:async()=>{for(let i=0;i<20&&!handler;i++)await new Promise(r=>setTimeout(r,0));assert.ok(handler);},invoke:(action,data)=>handler({},action,data),commands,prompts,starts,speechEvents,projectChildren,get copiedText(){return copiedText;},openedExternal,say:text=>activeWorker.stdout.write(JSON.stringify({type:'transcript',text})+'\n')};
+  return {ready:async()=>{for(let i=0;i<20&&!handler;i++)await new Promise(r=>setTimeout(r,0));assert.ok(handler);},invoke:async(action,data)=>{if(action==='chooseProject'){const assignment=await handler({},'chooseProject',data);return assignment?handler({},'assignProject',{...assignment,allAgents:assignAllProjects}):handler({},'status');}return handler({},action,data);},commands,prompts,starts,speechEvents,projectChildren,windows,get copiedText(){return copiedText;},openedExternal,say:text=>activeWorker.stdout.write(JSON.stringify({type:'transcript',text})+'\n')};
 }
 
 test('chats aislados: ID de sesión y mensajes conservados al reiniciar, sin llamar',async()=>{
@@ -178,13 +178,16 @@ test('asignar proyecto a todos detecta comando y permite iniciar y detener el se
     const assigned=await app.invoke('chooseProject',{id:second.id});
     assert.ok(assigned.chats.every(chat=>chat.project===sharedProject));
     assert.ok(assigned.chats.every(chat=>chat.launchCommand==='npm run dev'));
+    await app.invoke('openProjectTerminal',{id:second.id});
     await app.invoke('startProjectServer',{id:second.id});
     assert.ok((await app.invoke('status')).runningProjectIds.includes(second.id));
     assert.equal((await app.invoke('projectTerminalState',{id:second.id})).errorCount,0);app.projectChildren[0].stderr.write('npm error code ETEST: simulated failure\\n');await new Promise(resolve=>setImmediate(resolve));
+    app.projectChildren[0].stdout.write('\u001b[36mLocal: http://localhost:5173/\u001b[39m');await new Promise(resolve=>setTimeout(resolve,20));assert.deepEqual(app.openedExternal,['http://localhost:5173/']);
     const activeTerminal=await app.invoke('projectTerminalState',{id:second.id});assert.equal(activeTerminal.running,true);assert.equal(activeTerminal.errorCount,1);assert.ok(activeTerminal.logs.some(entry=>entry.text.includes('npm run dev')));
     await app.invoke('stopProjectServer',{id:second.id});
     assert.ok(!(await app.invoke('status')).runningProjectIds.includes(second.id));
     const stoppedTerminal=await app.invoke('projectTerminalState',{id:second.id});assert.equal(stoppedTerminal.running,false);assert.ok(stoppedTerminal.logs.some(entry=>entry.text.includes('detención del proceso')));
+    app.windows.at(-1).close();const cleared=await app.invoke('projectTerminalState',{id:second.id});assert.equal(cleared.logs.length,0);assert.equal(cleared.errorCount,0);assert.ok(!(await app.invoke('status')).projectTerminalIds.includes(second.id));
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 

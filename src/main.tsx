@@ -19,6 +19,7 @@ import './agent-stats.css';
 import './resource-panel.css';
 import './safety.css';
 import './runtime-setup.css';
+import './files-workspace.css';
 
 class AppErrorBoundary extends React.Component<{children:React.ReactNode},{error:Error|null;recoveryError:string}> {
   state:{error:Error|null;recoveryError:string}={error:null,recoveryError:''};

@@ -20,7 +20,7 @@ let win, worker, workerReady = false, workerModelReady=false, workerReadyTimer=n
 let appUpdate={status:'idle',currentVersion:typeof app?.getVersion==='function'?app.getVersion():'',version:'',percent:0,error:''};
 let chats = [], groups = [], selectedId = '', activeGroupId = '', participantIds = [], focusedId = '', deafenedIds = [], inputDevice = null, inputDevices = [], notificationBadgeCount=0;
 let voiceEngine = 'edge', whisperModel = 'small', modelPreference = '', activity = 'Listo', errorText = '', level = 0, generation = 0, speechId = 0, speechTimer, speechChatId = '';
-const clients = new Map(), starting = new Map(), groupPromptQueues = new Map(), privatePromptQueues = new Map(), pendingGroupMessages = new Map(), pendingApprovals = new Map(), projectServers = new Map(), projectTerminalLogs = new Map(), projectTerminalWindows = new Map(), projectTerminalErrorCounts = new Map(), agentActivityLogs = new Map(), agentTerminalWindows = new Map();
+const clients = new Map(), starting = new Map(), groupPromptQueues = new Map(), privatePromptQueues = new Map(), pendingGroupMessages = new Map(), pendingApprovals = new Map(), projectServers = new Map(), projectTerminalLogs = new Map(), projectTerminalWindows = new Map(), projectTerminalErrorCounts = new Map(), projectTerminalDismissed = new Set(), agentActivityLogs = new Map(), agentTerminalWindows = new Map();
 function resourceUsage(){const metrics=app.getAppMetrics(),cpuPercent=Math.min(100,Math.round(metrics.reduce((sum,item)=>sum+(item.cpu?.percentCPUUsage||0),0))),memory=metrics.reduce((sum,item)=>sum+(item.memory?.workingSetSize||0),0)*1024,total=os.totalmem();return {cpuPercent,memoryMB:Math.round(memory/1024/1024),memoryPercent:total?Math.min(100,Math.round(memory/total*100)):0};}
 const speechQueue = [];
 const simultaneousSpeechIds = new Map();
@@ -143,13 +143,22 @@ function setNotificationBadge(count){
 }
 function setActivity(text){activity=text;notify();}
 function fail(message){errorText=String(message);send('diagnostic',errorText);notify();}
+function clearProjectTerminalHistory(chatId){projectTerminalLogs.delete(chatId);projectTerminalErrorCounts.delete(chatId);}
 function appendProjectTerminalLog(chatId,stream,text){
   const value=String(text||'');if(!value)return;const logs=projectTerminalLogs.get(chatId)||[],clean=value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,''),entry={id:randomUUID(),time:Date.now(),stream,text:clean};logs.push(entry);let size=logs.reduce((sum,item)=>sum+item.text.length,0);while(logs.length>5000||size>1_000_000){size-=logs.shift().text.length;}projectTerminalLogs.set(chatId,logs);const isErrorLine=line=>!(/\b(?:0|no)\s+errors?\b/i.test(line))&&/\b(?:error|err!|failed|failure|exception|traceback|fatal|uncaught|rejected)\b/i.test(line),newErrors=stream==='system'?0:clean.split(/\r\n|\n|\r/).filter(isErrorLine).length,errorCount=(projectTerminalErrorCounts.get(chatId)||0)+newErrors;projectTerminalErrorCounts.set(chatId,errorCount);const terminal=projectTerminalWindows.get(chatId);if(terminal&&!terminal.isDestroyed())terminal.webContents.send('talk:project-log',{chatId,entry,running:projectServers.has(chatId),stopping:!!projectServers.get(chatId)?.stopping,errorCount});if(newErrors)notify();
 }
 function projectTerminalState(chatId){const chat=chatById(chatId);if(!chat)throw Error('Agente no encontrado');const server=projectServers.get(chatId);return {chatId,name:path.basename(chat.project||'')||chat.name,project:chat.project,command:chat.launchCommand||'',running:!!server,stopping:!!server?.stopping,errorCount:projectTerminalErrorCounts.get(chatId)||0,logs:projectTerminalLogs.get(chatId)||[]};}
+function projectFilePath(project,relative=''){
+  const root=path.resolve(project),target=path.resolve(root,String(relative||''));
+  if(target!==root&&!target.startsWith(root+path.sep))throw Error('La ruta debe permanecer dentro del proyecto');
+  let current=root;
+  for(const part of path.relative(root,target).split(path.sep).filter(Boolean)){current=path.join(current,part);if(fs.existsSync(current)&&fs.lstatSync(current).isSymbolicLink())throw Error('No se permiten enlaces simbólicos en el explorador de archivos');}
+  return target;
+}
+function projectDirectory(chatId){const chat=chatById(chatId);if(!chat?.project)throw Error('Este chat no tiene una carpeta de proyecto');const root=path.resolve(chat.project);if(!fs.existsSync(root)||!fs.statSync(root).isDirectory())throw Error('La carpeta del proyecto ya no existe');return root;}
 function openProjectTerminal(chatId){
-  const chat=chatById(chatId);if(!chat)throw Error('Agente no encontrado');if(!projectTerminalLogs.has(chatId))projectTerminalLogs.set(chatId,[]);if(!projectTerminalErrorCounts.has(chatId))projectTerminalErrorCounts.set(chatId,0);const existing=projectTerminalWindows.get(chatId);if(existing&&!existing.isDestroyed()){existing.show();existing.focus();return true;}
-  const terminal=new BrowserWindow({width:900,height:620,minWidth:760,minHeight:360,frame:false,title:path.basename(chat.project||'')||chat.name,transparent:true,backgroundColor:'#00000000',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});projectTerminalWindows.set(chatId,terminal);const round=()=>applyRoundedWindowShape(terminal);round();terminal.on?.('resize',round);terminal.on?.('maximize',round);terminal.on?.('unmaximize',round);terminal.on?.('closed',()=>{if(projectTerminalWindows.get(chatId)===terminal)projectTerminalWindows.delete(chatId);});
+  const chat=chatById(chatId);if(!chat)throw Error('Agente no encontrado');projectTerminalDismissed.delete(chatId);if(!projectTerminalLogs.has(chatId))projectTerminalLogs.set(chatId,[]);if(!projectTerminalErrorCounts.has(chatId))projectTerminalErrorCounts.set(chatId,0);const existing=projectTerminalWindows.get(chatId);if(existing&&!existing.isDestroyed()){existing.show();existing.focus();return true;}
+  const terminal=new BrowserWindow({width:900,height:620,minWidth:760,minHeight:360,frame:false,title:path.basename(chat.project||'')||chat.name,transparent:true,backgroundColor:'#00000000',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});projectTerminalWindows.set(chatId,terminal);const round=()=>applyRoundedWindowShape(terminal);round();terminal.on?.('resize',round);terminal.on?.('maximize',round);terminal.on?.('unmaximize',round);terminal.on?.('closed',()=>{if(projectTerminalWindows.get(chatId)!==terminal)return;projectTerminalWindows.delete(chatId);projectTerminalDismissed.add(chatId);if(!projectServers.has(chatId)){clearProjectTerminalHistory(chatId);notify();}});
   if(!app.isPackaged)void terminal.loadURL(`http://127.0.0.1:5173/?project-terminal=${encodeURIComponent(chatId)}`);else void terminal.loadFile(path.join(__dirname,'../dist/index.html'),{query:{'project-terminal':chatId}});notify();return true;
 }
 function appendAgentActivityLog(chatId,stream,text){
@@ -163,18 +172,43 @@ function openAgentTerminal(chatId){
 }
 function formatAgentToolStart(toolName,args={}){const name=String(toolName||'tool'),file=args?.path||args?.file_path||args?.filePath;if(name==='bash')return `$ ${String(args?.command||args?.script||'').slice(0,5000)}`;if(file)return `${name}: ${String(file)}`;return `${name} ${JSON.stringify(args).slice(0,1200)}`;}
 function formatAgentToolResult(result){const content=Array.isArray(result?.content)?result.content.filter(part=>part?.type==='text'&&typeof part.text==='string').map(part=>part.text).join('\n'):'';return content.slice(0,12000)||String(result?.details||'');}
+function detectProjectWebsite(serverRecord,text){
+  if(serverRecord.websiteCheckStarted||serverRecord.websiteOpened)return;
+  serverRecord.urlScanBuffer=(serverRecord.urlScanBuffer+String(text||'')).slice(-4000);
+  const urlText=serverRecord.urlScanBuffer.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'').replace(/[\x00-\x1f\x7f]/g,' ');
+  const candidates=urlText.match(/https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d{1,5})?(?:\/[^\s"'<>\x00-\x1f\x7f]*)?/ig)||[];
+  for(const candidate of candidates){
+    let url;try{url=new URL(candidate.replace(/[),.;!?]+$/,''));}catch{continue;}
+    if(!['http:','https:'].includes(url.protocol)||url.username||url.password)continue;
+    if(url.hostname==='0.0.0.0')url.hostname='127.0.0.1';
+    if(!['localhost','127.0.0.1','[::1]'].includes(url.hostname.toLowerCase()))continue;
+    serverRecord.websiteCheckStarted=true;serverRecord.websiteUrl=url.href;void openProjectWebsiteWhenReady(serverRecord,url.href);return;
+  }
+}
+async function openProjectWebsiteWhenReady(serverRecord,url){
+  for(let attempt=0;attempt<20;attempt++){
+    if(projectServers.get(serverRecord.chatId)!==serverRecord||serverRecord.stopping||serverRecord.child.exitCode!==null)return;
+    try{
+      const response=await fetch(url,{signal:AbortSignal.timeout(1200),redirect:'manual'}),statusCode=Number(response.status)||200;
+      if(statusCode>=200&&statusCode<500){try{await response.body?.cancel();}catch{}if(projectServers.get(serverRecord.chatId)!==serverRecord||serverRecord.stopping||serverRecord.child.exitCode!==null)return;await shell.openExternal(url);serverRecord.websiteOpened=true;appendProjectTerminalLog(serverRecord.chatId,'system',`\r\nSitio del proyecto listo: ${url} · Abierto en el navegador.\r\n`);return;}
+      try{await response.body?.cancel();}catch{}
+    }catch{}
+    await new Promise(resolve=>setTimeout(resolve,800));
+  }
+  serverRecord.websiteCheckStarted=false;
+}
 function startProjectServer(chatId){
   const chat=chatById(chatId);if(!chat)throw Error('Agente no encontrado');
   if(!chat.project||!fs.existsSync(chat.project))throw Error('Asigna una carpeta de proyecto antes de iniciarlo');
   if(!String(chat.launchCommand||'').trim())throw Error('No conocemos el comando para iniciar este proyecto');
   if(projectServers.has(chatId))return status();
   const child=spawn(chat.launchCommand,[],{cwd:chat.project,shell:true,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe']});
-  const serverRecord={child,command:chat.launchCommand,stopping:false,errorCountAtStart:projectTerminalErrorCounts.get(chatId)||0};projectServers.set(chatId,serverRecord);
+  const serverRecord={chatId,child,command:chat.launchCommand,stopping:false,errorCountAtStart:projectTerminalErrorCounts.get(chatId)||0,urlScanBuffer:'',websiteCheckStarted:false,websiteOpened:false};projectServers.set(chatId,serverRecord);
   appendProjectTerminalLog(chatId,'system',`$ ${chat.launchCommand}\r\n`);appendProjectTerminalLog(chatId,'system',`Iniciando ${chat.name} en ${chat.project}\r\n`);
-  child.stdout?.on('data',buffer=>appendProjectTerminalLog(chatId,'stdout',String(buffer)));
-  child.stderr?.on('data',buffer=>appendProjectTerminalLog(chatId,'stderr',String(buffer)));
-  child.on('error',error=>{if(projectServers.get(chatId)?.child===child)projectServers.delete(chatId);appendProjectTerminalLog(chatId,'stderr',`ERROR: No se pudo iniciar ${chat.name}: ${error.message}\r\n`);fail(`No se pudo iniciar ${chat.name}: ${error.message}`);});
-  child.on('exit',(code,signal)=>{if(projectServers.get(chatId)?.child===child)projectServers.delete(chatId);if(code!==null&&code!==0&&(projectTerminalErrorCounts.get(chatId)||0)===serverRecord.errorCountAtStart)appendProjectTerminalLog(chatId,'stderr',`ERROR: El proceso terminó con código ${code}.\r\n`);appendProjectTerminalLog(chatId,'system',`\r\nProceso finalizado${code===null?'':` con código ${code}`}${signal?` · ${signal}`:''}.\r\n`);send('diagnostic',`Proyecto · ${chat.name}: proceso finalizado${code===null?'':` (${code})`}${signal?` · ${signal}`:''}`);notify();});
+  child.stdout?.on('data',buffer=>{const text=String(buffer);appendProjectTerminalLog(chatId,'stdout',text);detectProjectWebsite(serverRecord,text);});
+  child.stderr?.on('data',buffer=>{const text=String(buffer);appendProjectTerminalLog(chatId,'stderr',text);detectProjectWebsite(serverRecord,text);});
+  child.on('error',error=>{if(projectServers.get(chatId)?.child===child)projectServers.delete(chatId);appendProjectTerminalLog(chatId,'stderr',`ERROR: No se pudo iniciar ${chat.name}: ${error.message}\r\n`);if(projectTerminalDismissed.has(chatId))clearProjectTerminalHistory(chatId);fail(`No se pudo iniciar ${chat.name}: ${error.message}`);});
+  child.on('exit',(code,signal)=>{if(projectServers.get(chatId)?.child===child)projectServers.delete(chatId);if(code!==null&&code!==0&&(projectTerminalErrorCounts.get(chatId)||0)===serverRecord.errorCountAtStart)appendProjectTerminalLog(chatId,'stderr',`ERROR: El proceso terminó con código ${code}.\r\n`);appendProjectTerminalLog(chatId,'system',`\r\nProceso finalizado${code===null?'':` con código ${code}`}${signal?` · ${signal}`:''}.\r\n`);send('diagnostic',`Proyecto · ${chat.name}: proceso finalizado${code===null?'':` (${code})`}${signal?` · ${signal}`:''}`);if(projectTerminalDismissed.has(chatId))clearProjectTerminalHistory(chatId);notify();});
   send('diagnostic',`Proyecto · ${chat.name}: iniciando con «${chat.launchCommand}»`);notify();return status();
 }
 function stopProjectServer(chatId){
@@ -553,6 +587,12 @@ function voiceTarget(text){
   if(group)return {chatIds:listening.filter(id=>group.memberIds.includes(id)),text};
   return {chatIds:listening,text};
 }
+async function transcribeDictation(data){
+  const mime=String(data?.mimeType||'').split(';')[0].toLowerCase(),extensions={'audio/webm':'webm','audio/ogg':'ogg','audio/mp4':'m4a','audio/wav':'wav','audio/mpeg':'mp3','audio/mp3':'mp3'};if(!extensions[mime])throw Error(`Formato de audio no compatible: ${mime||'desconocido'}.`);
+  const encoded=String(data?.data||'');if(!encoded||encoded.length>24_000_000)throw Error('La grabación está vacía o supera el límite de tamaño.');const audio=Buffer.from(encoded,'base64');if(!audio.length||audio.length>18_000_000)throw Error('La grabación supera el límite de 18 MB.');
+  const audioPath=path.join(os.tmpdir(),`talktopi-dictation-${randomUUID()}.${extensions[mime]}`);await fs.promises.writeFile(audioPath,audio);
+  try{return await new Promise((resolve,reject)=>{const child=spawn(python(),['-u',whisperFile('dictation.py'),audioPath],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_WHISPER_MODEL:whisperModel},stdio:['ignore','pipe','pipe']});let stdout='',stderr='',settled=false;const finish=(error,value)=>{if(settled)return;settled=true;clearTimeout(timer);error?reject(error):resolve(value);};const timer=setTimeout(()=>{child.kill();finish(Error('La transcripción tardó demasiado.'))},180000);child.stdout.on('data',chunk=>{stdout+=String(chunk);if(stdout.length>1_000_000){child.kill();finish(Error('La respuesta de Whisper supera el límite.'));}});child.stderr.on('data',chunk=>{if(stderr.length<12000)stderr+=String(chunk);});child.on('error',error=>finish(Error(`No se pudo iniciar Whisper: ${error.message}`)));child.on('close',code=>{if(settled)return;let result;try{result=JSON.parse(stdout.trim());}catch{finish(Error(stderr.trim()||'Whisper devolvió una respuesta no válida.'));return;}if(code!==0||result.error){finish(Error(result.error||stderr.trim()||'Whisper no pudo transcribir el audio.'));return;}finish(null,String(result.text||''));});});}finally{await fs.promises.unlink(audioPath).catch(()=>{});}
+}
 function startWorker(){return new Promise(resolve=>{
   workerReady=false;workerModelReady=false;
   const child=spawn(python(),['-u',whisperFile('worker.py')],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_WHISPER_MODEL:whisperModel,...(inputDevice===null?{}:{TALKTOPI_INPUT_DEVICE:String(inputDevice)})},stdio:['pipe','pipe','pipe']});worker=child;
@@ -834,6 +874,8 @@ async function listInputs(){
     child.on('close',code=>{clearTimeout(timer);if(code!==0)return reject(Error(err.slice(0,300)||'No se pudieron listar micrófonos'));try{const data=JSON.parse(output);inputDevices=data.items;notify();resolve(data);}catch(e){reject(e);}});
   });
 }
+let roundedShapeTimer=null;
+function scheduleRoundedWindowShape(target=win){if(roundedShapeTimer)clearTimeout(roundedShapeTimer);roundedShapeTimer=setTimeout(()=>{roundedShapeTimer=null;applyRoundedWindowShape(target);},60);}
 function applyRoundedWindowShape(target=win){
   if(process.platform!=='win32'||!target||target.isDestroyed?.()||typeof target.setShape!=='function')return;
   const {width,height}=target.getContentBounds(),radius=Math.min(12,Math.floor(Math.min(width,height)/2));
@@ -854,7 +896,7 @@ function requestWindowClose(){
 function createWindow(){
   win=new BrowserWindow({width:1320,height:760,minWidth:760,minHeight:560,frame:false,title:'TalkToPi',transparent:true,backgroundColor:'#00000000',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
   allowClose=false;closePromptOpen=false;
-  applyRoundedWindowShape();win.on?.('resize',applyRoundedWindowShape);win.on?.('maximize',applyRoundedWindowShape);win.on?.('unmaximize',applyRoundedWindowShape);setNotificationBadge(notificationBadgeCount);
+  applyRoundedWindowShape();win.on?.('resize',()=>scheduleRoundedWindowShape(win));win.on?.('maximize',()=>scheduleRoundedWindowShape(win));win.on?.('unmaximize',()=>scheduleRoundedWindowShape(win));setNotificationBadge(notificationBadgeCount);
   win.on?.('close',event=>{if(allowClose)return;event.preventDefault();void requestWindowClose();});
   win.webContents.on?.('before-input-event',(event,input)=>{
     if(input.type!=='keyDown'||!(input.control||input.meta)||input.alt)return;
@@ -900,6 +942,11 @@ app.whenReady().then(()=>{
       case 'setGroupColor':{const group=groupById(data?.id);if(!group)throw Error('Grupo no encontrado');const color=String(data?.color||'');if(!['#7056c8','#287f82','#3e69b5','#a44972','#b45d35','#668b3c','#397a9b','#9b4c4c','#8560a8','#9a7a2f'].includes(color))throw Error('Color de grupo no válido');group.color=color;persist();notify();return status();}
       case 'setAgentRole':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');const role=String(data?.role||'').trim();if(role.length>300)throw Error('El rol no puede superar 300 caracteres');if([...clients.values()].some(client=>client.chat.id===chat.id&&client.busy)||participantIds.includes(chat.id)||[...starting.keys()].some(key=>key===chat.id||key.endsWith(`:${chat.id}`)))throw Error('Espera a que el agente termine y salga de la llamada para cambiar su rol');for(const [key,client] of clients)if(client.chat.id===chat.id){clients.delete(key);client.child.kill();}chat.role=role;persist();notify();return status();}
       case 'openProjectFolder':{const chat=chatById(data?.id);if(!chat?.project)throw Error('Este chat no tiene una carpeta de proyecto');if(!fs.existsSync(chat.project)||!fs.statSync(chat.project).isDirectory())throw Error('La carpeta del proyecto ya no existe');const error=await shell.openPath(chat.project);if(error)throw Error(error);return true;}
+      case 'projectFilesList':{const root=projectDirectory(data?.id),dir=projectFilePath(root,data?.path||'');if(!fs.statSync(dir).isDirectory())throw Error('La ruta no es una carpeta');return fs.readdirSync(dir,{withFileTypes:true}).filter(entry=>entry.name!=='.git'&&entry.name!=='node_modules').map(entry=>({name:entry.name,path:path.relative(root,path.join(dir,entry.name)).split(path.sep).join('/'),directory:entry.isDirectory(),size:entry.isFile()?fs.statSync(path.join(dir,entry.name)).size:0})).sort((a,b)=>Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name,undefined,{sensitivity:'base'}));}
+      case 'projectFileRead':{const root=projectDirectory(data?.id),file=projectFilePath(root,data?.path);const stat=fs.statSync(file);if(!stat.isFile()||stat.size>2_000_000)throw Error('El archivo no existe o supera el límite de 2 MB');return fs.readFileSync(file,'utf8');}
+      case 'projectImageRead':{const root=projectDirectory(data?.id),file=projectFilePath(root,data?.path),mime=({'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp','.bmp':'image/bmp','.avif':'image/avif'}[path.extname(file).toLowerCase()]);if(!mime)throw Error('Formato de imagen no compatible');const stat=fs.statSync(file);if(!stat.isFile()||stat.size>20_000_000)throw Error('La imagen supera el límite de 20 MB');return `data:${mime};base64,${fs.readFileSync(file).toString('base64')}`;}
+      case 'projectFileWrite':{const root=projectDirectory(data?.id),file=projectFilePath(root,data?.path);if(fs.existsSync(file)&&!fs.statSync(file).isFile())throw Error('La ruta no es un archivo');const content=String(data?.content??'');if(Buffer.byteLength(content,'utf8')>2_000_000)throw Error('El archivo supera el límite de 2 MB');fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,content,'utf8');return true;}
+      case 'projectFileImport':{const root=projectDirectory(data?.id),dir=projectFilePath(root,data?.path||''),files=Array.isArray(data?.files)?data.files:[];if(!fs.statSync(dir).isDirectory())throw Error('El destino no es una carpeta');if(files.length>30)throw Error('Puedes importar hasta 30 archivos a la vez');for(const item of files){const name=path.basename(String(item?.name||''));if(!name||name==='.'||name==='..')throw Error('Nombre de archivo no válido');const target=projectFilePath(root,path.relative(root,path.join(dir,name)));const bytes=Buffer.from(String(item?.data||''),'base64');if(bytes.length>20_000_000)throw Error(`${name} supera el límite de 20 MB`);fs.writeFileSync(target,bytes);}return true;}
       case 'setProjectLaunchCommand':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(projectServers.has(chat.id))throw Error('Detén el servidor antes de cambiar el comando');const command=String(data?.command||'').trim();if(command.length>500)throw Error('El comando no puede superar 500 caracteres');chat.launchCommand=command;persist();notify();return status();}
       case 'inferProjectLaunchCommand':return inferProjectLaunchCommand(data?.id);
       case 'startProjectServer':return startProjectServer(data?.id);
@@ -913,26 +960,33 @@ app.whenReady().then(()=>{
       case 'gitDiff':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)throw Error('Este agente todavía no tiene una carpeta de proyecto.');return readGitDiff(chat.project,String(data?.path||''));}
       case 'gitGenerateCommitMessage':{const chat=chatById(data?.id);if(!chat)throw Error('Chat no encontrado');if(!chat.project)throw Error('Este chat todavía no tiene una carpeta de proyecto.');return generateGitCommitMessage(chat);}
       case 'copyText':clipboard.writeText(String(data?.text??''));return true;
-      case 'openMessageLink':{const value=String(data?.url||'').trim();let target;try{target=new URL(value);}catch{throw Error('El enlace no es válido');}if(!['http:','https:'].includes(target.protocol)||target.username||target.password)throw Error('Solo se pueden abrir enlaces HTTP o HTTPS');const response=await fetch(target,{signal:AbortSignal.timeout(20000),headers:{accept:'image/*,*/*;q=0.8'}}),mime=(response.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();if(!response.ok||!mime.startsWith('image/')){await response.body?.cancel().catch(()=>{});await shell.openExternal(target.href);return {type:'external'};}const length=Number(response.headers.get('content-length')||0);if(length>12_000_000){await response.body?.cancel().catch(()=>{});await shell.openExternal(target.href);return {type:'external'};}const bytes=Buffer.from(await response.arrayBuffer());if(bytes.length>12_000_000){await shell.openExternal(target.href);return {type:'external'};}return {type:'image',src:`data:${mime};base64,${bytes.toString('base64')}`,path:target.href};}
+      case 'openMessageLink':{const value=String(data?.url||'').trim();let target;try{target=new URL(value);}catch{target=null;}if(target&&['http:','https:'].includes(target.protocol)&&!target.username&&!target.password){const response=await fetch(target,{signal:AbortSignal.timeout(20000),headers:{accept:'image/*,*/*;q=0.8'}}),mime=(response.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();if(!response.ok||!mime.startsWith('image/')){await response.body?.cancel().catch(()=>{});await shell.openExternal(target.href);return {type:'external'};}const length=Number(response.headers.get('content-length')||0);if(length>12_000_000){await response.body?.cancel().catch(()=>{});await shell.openExternal(target.href);return {type:'external'};}const bytes=Buffer.from(await response.arrayBuffer());if(bytes.length>12_000_000){await shell.openExternal(target.href);return {type:'external'};}return {type:'image',src:`data:${mime};base64,${bytes.toString('base64')}`,path:target.href};}if(target)throw Error('Solo se admiten enlaces HTTP o HTTPS');let localPath;try{localPath=path.isAbsolute(value)?value:path.resolve(chatById(selectedId)?.project||process.cwd(),decodeURIComponent(value.split(/[?#]/)[0]));}catch{throw Error('La ruta de imagen no es válida');}const extension=path.extname(localPath).toLowerCase(),mime=({'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif','.avif':'image/avif'}[extension]);if(!mime)throw Error('El enlace no apunta a una imagen compatible');const stat=fs.statSync(localPath);if(!stat.isFile()||stat.size>12_000_000)throw Error('No se pudo abrir la imagen (archivo inexistente o demasiado grande)');const bytes=fs.readFileSync(localPath);return {type:'image',src:`data:${mime};base64,${bytes.toString('base64')}`,path:localPath};}
       case 'openImageLocation':{const value=String(data?.path||'').trim();if(!value||value.length>4096)throw Error('Ruta de imagen no válida');if(/^https?:\/\//i.test(value)){await shell.openExternal(value);return true;}let localPath;if(path.isAbsolute(value))localPath=value;else if(value.startsWith('file://'))localPath=fileURLToPath(value);else throw Error('Solo se pueden abrir rutas locales o enlaces HTTP/HTTPS');if(!fs.existsSync(localPath))throw Error('La ruta de la imagen ya no existe');shell.showItemInFolder(localPath);return true;}
+      case 'prepareProjectAssignment':{
+        const chat=chatById(data?.id||selectedId);if(!chat)throw Error('Chat no encontrado');
+        const canChange=target=>!dialing&&!projectServers.has(target.id)&&!(connected&&participantIds.includes(target.id))&&![...starting.keys()].some(key=>key===target.id||key.endsWith(`:${target.id}`))&&![...clients.values()].some(client=>client.chat.id===target.id&&client.busy);
+        if(!canChange(chat))throw Error('Espera a que termine el agente, salga de la llamada o detén el servidor antes de cambiar su proyecto');
+        const result=await dialog.showOpenDialog(win,{properties:['openDirectory']});const project=result.filePaths?.[0];
+        if(result.canceled||!project||project===chat.project)return null;
+        if(!canChange(chat))throw Error('El agente empezó a trabajar o inició un servidor; vuelve a intentarlo');
+        return {id:chat.id,name:chat.name,project};
+      }
+      case 'assignProject':{
+        const chat=chatById(data?.id);if(!chat)throw Error('Chat no encontrado');const project=String(data?.project||'');
+        if(!project||!fs.existsSync(project)||!fs.statSync(project).isDirectory())throw Error('La carpeta del proyecto ya no existe');
+        const targets=data?.allAgents?chats:[chat],canChange=target=>!dialing&&!projectServers.has(target.id)&&!(connected&&participantIds.includes(target.id))&&![...starting.keys()].some(key=>key===target.id||key.endsWith(`:${target.id}`))&&![...clients.values()].some(client=>client.chat.id===target.id&&client.busy);
+        const blocked=targets.find(target=>!canChange(target));if(blocked)throw Error(data?.allAgents?`${blocked.name} está trabajando, en una llamada o ejecutando un servidor. Detén esas tareas antes de asignar el proyecto a todos.`:'El agente empezó a trabajar o inició un servidor; vuelve a intentarlo');
+        for(const target of targets){if(target.project===project)continue;for(const client of clients.values())if(client.chat.id===target.id){clients.delete(client.key);client.child.kill();}target.project=project;target.launchCommand=detectProjectLaunchCommand(project);if(target.legacy){target.legacy=false;target.sessionId=randomUUID();}}
+        persist();notify();return status();
+      }
       case 'chooseProject':{
         const chat=chatById(data?.id||selectedId);if(!chat)throw Error('Chat no encontrado');
         const canChange=target=>!dialing&&!projectServers.has(target.id)&&!(connected&&participantIds.includes(target.id))&&![...starting.keys()].some(key=>key===target.id||key.endsWith(`:${target.id}`))&&![...clients.values()].some(client=>client.chat.id===target.id&&client.busy);
         if(!canChange(chat))throw Error('Espera a que termine el agente, salga de la llamada o detén el servidor antes de cambiar su proyecto');
-        const result=await dialog.showOpenDialog(win,{properties:['openDirectory']});
-        const project=result.filePaths?.[0];if(result.canceled||!project||project===chat.project)return status();
+        const result=await dialog.showOpenDialog(win,{properties:['openDirectory']});const project=result.filePaths?.[0];
+        if(result.canceled||!project||project===chat.project)return null;
         if(!canChange(chat))throw Error('El agente empezó a trabajar o inició un servidor; vuelve a intentarlo');
-        const choice=await dialog.showMessageBox(win,{type:'question',title:'Asignar carpeta de proyecto',message:`¿A quién quieres asignar esta carpeta?\n\n${project}`,buttons:[`Solo a ${chat.name}`,'A todos los agentes','Cancelar'],defaultId:0,cancelId:2,noLink:true});
-        if(choice.response===2)return status();
-        const targets=choice.response===1?chats:[chat],blocked=targets.find(target=>!canChange(target));
-        if(blocked)throw Error(choice.response===1?`${blocked.name} está trabajando, en una llamada o ejecutando un servidor. Detén esas tareas antes de asignar el proyecto a todos.`:'El agente empezó a trabajar o inició un servidor; vuelve a intentarlo');
-        for(const target of targets){
-          if(target.project===project)continue;
-          for(const client of clients.values())if(client.chat.id===target.id){clients.delete(client.key);client.child.kill();}
-          target.project=project;target.launchCommand=detectProjectLaunchCommand(project);
-          if(target.legacy){target.legacy=false;target.sessionId=randomUUID();}
-        }
-        persist();notify();return status();
+        return {id:chat.id,name:chat.name,project};
       }
       case 'prompt':return groupById(data?.chatId)?groupPrompt(data.chatId,data?.text,'text',data?.images):prompt(data?.chatId,data?.text,'text',data?.images);
       case 'retryPrompt':return retryPrompt(data?.chatId,data?.messageId);
@@ -944,6 +998,7 @@ app.whenReady().then(()=>{
       case 'removeParticipant':removeParticipant(data?.id);return status();
       case 'focusParticipant':if(!participantIds.includes(data?.id))throw Error('Este agente no está en la llamada');focusedId=data.id;notify();return status();
       case 'toggleDeaf':if(!connected||!participantIds.includes(data?.id))throw Error('Este agente no está en la llamada');deafenedIds=deafenedIds.includes(data.id)?deafenedIds.filter(id=>id!==data.id):[...deafenedIds,data.id];notify();return status();
+      case 'transcribeDictation':return transcribeDictation(data);
       case 'inputs':return listInputs();
       case 'inputDevice':{
         const id=data?.id;if(id!==null&&(!Number.isInteger(id)||!inputDevices.some(d=>d.id===id)))throw Error('Micrófono no disponible');
