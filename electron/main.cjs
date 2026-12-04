@@ -129,6 +129,13 @@ function createGroup(memberIds=participantIds,name=''){
   const group={id:randomUUID(),name:customName||`Grupo · ${members.map(c=>c.name).join(', ')}`,icon:'hash',color:'#7056c8',memberIds:members.map(c=>c.id),messages:[],sessionIds:Object.fromEntries(members.map(c=>[c.id,randomUUID()])),cursors:{}};
   groups.push(group);if(connected)activeGroupId=group.id;selectedId=group.id;persist();notify();return group;
 }
+function addGroupMembers(id,memberIds=[]){
+  const group=groupById(id);if(!group)throw Error('Grupo no encontrado');
+  const ids=[...new Set(Array.isArray(memberIds)?memberIds:[])].filter(memberId=>!group.memberIds.includes(memberId));
+  const members=ids.map(chatById);if(!members.length||members.some(member=>!member))throw Error('Selecciona al menos un agente nuevo para añadir');
+  group.memberIds.push(...members.map(member=>member.id));group.sessionIds=group.sessionIds||{};for(const member of members)group.sessionIds[member.id]=randomUUID();
+  persist();notify();return group;
+}
 function piInvocation(args=[]){
   return resolvePiInvocation({args,env:{...process.env,TALKTOPI_APP_SETTINGS_FILE:settingsFile()},appRoot:app.getAppPath(),resourcesPath:process.resourcesPath,packaged:app.isPackaged,electronPath:process.execPath});
 }
@@ -721,7 +728,7 @@ function requestWindowClose(){
   if(closePromptOpen)return;closePromptOpen=true;send('confirm-close',{agents:busyAgents});
 }
 function createWindow(){
-  win=new BrowserWindow({width:1320,height:760,minWidth:760,minHeight:560,frame:false,title:'TalkToPi',backgroundColor:'#111318',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+  win=new BrowserWindow({width:1320,height:760,minWidth:760,minHeight:560,frame:false,title:'TalkToPi',transparent:true,backgroundColor:'#00000000',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
   allowClose=false;closePromptOpen=false;
   win.on?.('close',event=>{if(allowClose)return;event.preventDefault();void requestWindowClose();});
   win.webContents.on?.('before-input-event',(event,input)=>{
@@ -757,6 +764,7 @@ app.whenReady().then(()=>{
       case 'history':{const group=groupById(data?.id);if(group)return group.messages;const chat=chatById(data?.id);if(!chat)throw Error('Chat no encontrado');if(chat.legacy&&!chat.messages.length&&chat.project)await ensurePi(chat);return chat.messages;}
       case 'createChat':return createChat();
       case 'createGroup':{if(connected||dialing)throw Error('Cuelga la llamada antes de crear un grupo');createGroup(data?.memberIds,data?.name);return status();}
+      case 'addGroupMembers':{if(connected||dialing)throw Error('Cuelga la llamada antes de modificar el grupo');addGroupMembers(data?.id,data?.memberIds);return status();}
       case 'deleteChat':return deleteChat(data?.id);
       case 'deleteGroup':return deleteGroup(data?.id);
       case 'selectChat':if(!chatById(data?.id)&&!groupById(data?.id))throw Error('Chat no encontrado');selectedId=data.id;persist();notify();return status();

@@ -111,6 +111,10 @@ test('crear grupo seleccionando agentes sin iniciar una llamada',async()=>{
     assert.equal(created.connected,false);assert.equal(created.groups.length,1);assert.equal(created.selectedId,created.groups[0].id);assert.equal(created.groups[0].name,'Diseño');
     assert.deepEqual(Array.from(created.groups[0].memberIds),[first.id,second.id]);assert.ok(created.groups[0].sessionIds[first.id]);assert.ok(created.groups[0].sessionIds[second.id]);
     await assert.rejects(app.invoke('createGroup',{memberIds:[first.id]}),/al menos dos agentes/);
+    const third=(await app.invoke('createChat')).chats.find(chat=>![first.id,second.id].includes(chat.id));assert.ok(third);
+    const expanded=await app.invoke('addGroupMembers',{id:created.groups[0].id,memberIds:[third.id]});
+    assert.deepEqual(Array.from(expanded.groups[0].memberIds),[first.id,second.id,third.id]);assert.ok(expanded.groups[0].sessionIds[third.id]);
+    await assert.rejects(app.invoke('addGroupMembers',{id:created.groups[0].id,memberIds:[third.id]}),/al menos un agente nuevo/);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
