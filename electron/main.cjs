@@ -16,7 +16,7 @@ const os = require('node:os');
 const { resolvePiInvocation } = require('./pi-runtime.cjs');
 const { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary } = require('./git-status.cjs');
 
-let win, worker, workerReady = false, connected = false, dialing = false, muted = false, allowClose = false, closePromptOpen = false, alwaysAllowSensitiveActions = false;
+let win, worker, workerReady = false, workerReadyTimer=null, connected = false, dialing = false, muted = false, allowClose = false, closePromptOpen = false, alwaysAllowSensitiveActions = false;
 let appUpdate={status:'idle',currentVersion:typeof app?.getVersion==='function'?app.getVersion():'',version:'',percent:0,error:''};
 let chats = [], groups = [], selectedId = '', activeGroupId = '', participantIds = [], focusedId = '', deafenedIds = [], inputDevice = null, inputDevices = [];
 let voiceEngine = 'edge', whisperModel = 'small', modelPreference = '', activity = 'Listo', errorText = '', level = 0, generation = 0, speechId = 0, speechTimer, speechChatId = '';
@@ -402,7 +402,7 @@ function runPrivatePromptQueue(client){
 }
 async function prompt(chatId,text,source='text',rawImages=[]){
   const chat=chatById(chatId);if(!chat)throw Error('Chat no encontrado');
-  text=String(text||'').trim();const images=validateImages(rawImages);if((!text&&!images.length)||text.length>20000)throw Error('Mensaje vacío o demasiado largo');
+  text=String(text||'').trim();const images=validateImages(rawImages);if(!text&&!images.length)throw Error('Mensaje vacío');
   if(!text)text='¿Qué aparece en esta imagen?';
   const client=await ensurePi(chat);if(connected&&participantIds.includes(chat.id))pauseMic();
   const queue=privatePromptQueues.get(client.key)||[];const id=randomUUID();queue.push({id,text,source,images});privatePromptQueues.set(client.key,queue);notify();runPrivatePromptQueue(client);
@@ -441,7 +441,7 @@ function runGroupPromptQueue(client){
 }
 async function groupPrompt(groupId,text,source='text',rawImages=[],targetedIds=null){
   const group=groupById(groupId);if(!group)throw Error('Grupo no encontrado');
-  text=String(text||'').trim();const images=validateImages(rawImages);if((!text&&!images.length)||text.length>20000)throw Error('Mensaje vacío o demasiado largo');if(!text)text='¿Qué aparece en esta imagen?';
+  text=String(text||'').trim();const images=validateImages(rawImages);if(!text&&!images.length)throw Error('Mensaje vacío');if(!text)text='¿Qué aparece en esta imagen?';
   const everyoneMentioned=/(?:^|\s)@everyone(?![\p{L}\p{N}_-])/iu.test(text);
   const mentioned=everyoneMentioned?group.memberIds:mentionedAgents(group,text);
   if(!everyoneMentioned&&!mentioned.length&&/@[\p{L}]/u.test(text))throw Error('La @mención no pertenece a este grupo');
@@ -469,15 +469,21 @@ function voiceTarget(text){
   return {chatIds:listening,text};
 }
 function startWorker(){return new Promise((resolve,reject)=>{
+  workerReady=false;
   const child=spawn(python(),['-u',whisperFile('worker.py')],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_WHISPER_MODEL:whisperModel,...(inputDevice===null?{}:{TALKTOPI_INPUT_DEVICE:String(inputDevice)})},stdio:['pipe','pipe','pipe']});worker=child;
-  let ready=false;const timer=setTimeout(()=>{if(!ready){child.kill();reject(Error('Whisper no terminó de cargar en 3 minutos'));}},180000);
-  child.on('error',e=>{clearTimeout(timer);if(!ready){ready=true;reject(Error(`Python: ${e.message}`));}else fail(`Python: ${e.message}`);});
-  child.on('exit',code=>{clearTimeout(timer);if(!ready){ready=true;reject(Error(`Whisper se cerró (${code})`));}if(worker===child){worker=null;workerReady=false;if(connected)fail(`Whisper se cerró (${code})`);notify();}});
+  let modelReady=false;const timer=setTimeout(()=>{if(!modelReady){child.kill();reject(Error('Whisper no terminó de cargar en 3 minutos'));}},180000);
+  child.on('error',e=>{clearTimeout(timer);if(!modelReady){modelReady=true;reject(Error(`Python: ${e.message}`));}else fail(`Python: ${e.message}`);});
+  child.on('exit',code=>{clearTimeout(timer);if(!modelReady){modelReady=true;reject(Error(`Whisper se cerró (${code})`));}if(worker===child){worker=null;workerReady=false;clearTimeout(workerReadyTimer);workerReadyTimer=null;if(connected)fail(`Whisper se cerró (${code})`);notify();}});
   child.stderr.on('data',b=>{const s=String(b).trim();if(s)send('diagnostic',`Whisper: ${s.slice(0,300)}`);});
   parseLines(child.stdout,r=>{
-    if(r.type==='error'){fail(r.message);if(!ready){ready=true;clearTimeout(timer);reject(Error(r.message));}return;}
+    if(r.type==='error'){fail(r.message);if(!modelReady){modelReady=true;clearTimeout(timer);reject(Error(r.message));}return;}
+    if(r.type==='model_ready'&&!modelReady){modelReady=true;clearTimeout(timer);resolve();}
     if(r.type==='devices'){inputDevices=r.items;notify();}
-    if(r.type==='ready'){workerReady=true;if(!ready){ready=true;clearTimeout(timer);resolve();}notify();}
+    if(r.type==='ready'){
+      workerReady=true;clearTimeout(workerReadyTimer);workerReadyTimer=null;
+      if(connected)setActivity('En llamada');
+      notify();
+    }
     if(r.type==='level'){level=r.rms;send('level',level);}
     if(r.type==='transcript'&&connected&&!muted&&!speechActive()){
       const target=voiceTarget(r.text);
@@ -490,7 +496,7 @@ function startWorker(){return new Promise((resolve,reject)=>{
   });
 });}
 function endCall(){
-  generation++;dialing=false;connected=false;activeGroupId='';participantIds=[];focusedId='';deafenedIds=[];stopSpeech();workerCommand('stop');
+  generation++;dialing=false;connected=false;clearTimeout(workerReadyTimer);workerReadyTimer=null;activeGroupId='';participantIds=[];focusedId='';deafenedIds=[];stopSpeech();workerCommand('stop');
   if(worker){const old=worker;worker=null;workerReady=false;setTimeout(()=>{if(old.exitCode===null)old.kill();},1500).unref();}
   activity='Listo';notify();
 }
@@ -513,13 +519,16 @@ async function join(){
     const greetings=members.map(chat=>{let resolveAudio;const audioPromise=new Promise(resolve=>{resolveAudio=resolve;});return {chat,text:casualGreeting(),audioPromise,resolveAudio};});
     let nextGreeting=0;
     const voicePreparation=Promise.all(Array.from({length:Math.min(4,greetings.length)},async()=>{while(nextGreeting<greetings.length){const job=greetings[nextGreeting++];try{job.resolveAudio(await generateSpeech(job.chat,job.text));}catch{job.resolveAudio(null);}}}));
+    setActivity('Conectando con los agentes…');
     await Promise.all(members.map(c=>ensurePi(c,group)));if(token!==generation)return status();
+    setActivity('Preparando reconocimiento de voz…');
     await startWorker();if(token!==generation)return status();
     const minRingMs=850,ringRemaining=minRingMs-(Date.now()-startedAt);if(ringRemaining>0)await new Promise(resolve=>setTimeout(resolve,ringRemaining));
     await voicePreparation;
     if(token!==generation)return status();
     const first=members[0],firstGreeting=greetings[0];participantIds=[first.id];focusedId=first.id;activeGroupId=group?.id||'';connected=true;dialing=false;
-    if(muted)pauseMic();setActivity('En llamada');
+    if(muted)pauseMic();setActivity(workerReady?'En llamada':'En llamada · conectando micrófono');
+    if(!workerReady)workerReadyTimer=setTimeout(()=>{if(connected&&generation===token&&!workerReady){activity='Micrófono no disponible';fail('El micrófono no respondió. Revisa la entrada seleccionada en Ajustes de audio.');}},15000);
     if(group)appendGroupMessage(group,'pi',firstGreeting.text,first,'greeting');
     else appendMessage(first,'pi',firstGreeting.text,'greeting');
     playGreeting(first,firstGreeting.text,firstGreeting.audioPromise);
@@ -601,7 +610,7 @@ async function generateGitCommitMessage(chat){
     if(configuredModel&&!model)throw Error(`El modelo actual (${configuredModel}) no está disponible. Comprueba la autenticación de Pi.`);
     if(!model)throw Error('No hay un modelo disponible. Conecta una cuenta de proveedor en Pi.');
     const files=snapshot.files.map(file=>`${file.kind==='untracked'?'A':file.kind==='deleted'?'D':file.kind==='added'?'A':'M'} ${file.path}`).join('\n');
-    const prompt=`Eres ${chat.name}, el agente seleccionado para este proyecto.${chat.role?` Tu rol es: ${chat.role}.`:''} Redacta un mensaje general de commit breve y específico, en español, en modo imperativo y en una sola línea (máximo 72 caracteres). No incluyas comillas, Markdown ni explicaciones. Describe únicamente cambios que aparezcan en el diff; si encaja, usa un prefijo convencional como feat:, fix: o refactor:.\n\nRama: ${snapshot.branch}\nArchivos modificados:\n${files}\n\nDiff real:\n${snapshot.diff||'[No hay diff textual disponible; usa los nombres y estados de archivo.]'}`;
+    const prompt=`Eres ${chat.name}, el agente seleccionado para este proyecto.${chat.role?` Tu rol es: ${chat.role}.`:''} Revisa la lista completa de archivos y sus diffs antes de sintetizar el propósito común de todos los cambios, no solo el primero. Redacta un mensaje general de commit breve y específico, en español, en modo imperativo y en una sola línea (máximo 72 caracteres). No incluyas comillas, Markdown ni explicaciones. No inventes cambios que no aparezcan en los archivos; si encaja, usa un prefijo convencional como feat:, fix: o refactor:.\n\nRama: ${snapshot.branch}\nArchivos modificados:\n${files}\n\nDiff real:\n${snapshot.diff||'[No hay diff textual disponible; usa los nombres y estados de archivo.]'}`;
     const response=await runtime.completeSimple(model,{messages:[{role:'user',content:prompt}]},{maxTokens:120,signal:AbortSignal.timeout(60000)});
     const text=Array.isArray(response.content)?response.content.filter(part=>part?.type==='text'&&typeof part.text==='string').map(part=>part.text).join('').trim():'';
     const message=text.replace(/^```[^\n]*\n?/,'').replace(/\n?```$/,'').split(/\r?\n/).map(line=>line.trim()).find(Boolean)?.replace(/^(?:mensaje de commit|commit)\s*:\s*/i,'').replace(/^['"`]|['"`]$/g,'').trim();

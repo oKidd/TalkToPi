@@ -32,7 +32,7 @@ test('Git Source Control devuelve rama, commits y archivos cambiados', async () 
     assert.match((await readGitDiff(repo,'readme.md')).working,/\+updated/);
     const summary=await readGitChangeSummary(repo);
     assert.match(summary.diff,/\+updated/);
-    assert.match(summary.diff,/Archivo nuevo: new\.txt/);
+    assert.match(summary.diff,/### new\.txt\nnew/);
     assert.ok(summary.files.length===2);
     await assert.rejects(runGitAction(repo,'stage',{paths:['../outside.txt']}),/selección de archivos cambió/i);
     let updated=await runGitAction(repo,'stage',{paths:['readme.md']});

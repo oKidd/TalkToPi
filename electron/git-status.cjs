@@ -153,30 +153,48 @@ async function runGitAction(projectPath, action, payload = {}) {
   return readGitStatus(root);
 }
 
+function splitDiffPatchesByPath(output){
+  const patches=new Map(),sections=output.split(/(?=^diff --git )/m);
+  for(const patch of sections){
+    if(!patch.startsWith('diff --git '))continue;
+    const newPath=patch.match(/^\+\+\+ b\/(.+)$/m)?.[1],oldPath=patch.match(/^--- a\/(.+)$/m)?.[1],filePath=newPath||oldPath;
+    if(filePath)patches.set(filePath.replace(/\\/g,'/'),patch);
+  }
+  return patches;
+}
+
 async function readGitChangeSummary(projectPath) {
   const root = await repositoryRoot(projectPath);
   if (!root) throw new Error('Este proyecto todavía no tiene un repositorio Git.');
   const status = await readGitStatus(root);
   if (!status.changes.length) throw new Error('No hay cambios para resumir.');
-  const [staged, working] = await Promise.all([
-    git(root, ['diff', '--cached', '--no-ext-diff', '--no-color']),
-    git(root, ['diff', '--no-ext-diff', '--no-color']),
+  const changes=status.changes;
+  const [stagedDiff,workingDiff]=await Promise.all([
+    git(root,['-c','core.quotepath=false','diff','--cached','--no-ext-diff','--no-color','--unified=0']),
+    git(root,['-c','core.quotepath=false','diff','--no-ext-diff','--no-color','--unified=0']),
   ]);
-  const untracked = [];
-  for (const change of status.changes.filter(item => item.kind === 'untracked')) {
-    const absolute = path.resolve(root, change.path), relative = path.relative(root, absolute);
-    if (relative.startsWith('..') || path.isAbsolute(relative)) continue;
-    try {
-      const stat = fs.lstatSync(absolute);
-      if (!stat.isFile() || stat.size > 12000) { untracked.push(`### Archivo nuevo: ${change.path}\n[contenido omitido: archivo no textual o mayor a 12 KB]`); continue; }
-      const data = fs.readFileSync(absolute);
-      if (data.includes(0)) { untracked.push(`### Archivo nuevo: ${change.path}\n[contenido binario omitido]`); continue; }
-      untracked.push(`### Archivo nuevo: ${change.path}\n${data.toString('utf8')}`);
-    } catch { untracked.push(`### Archivo nuevo: ${change.path}\n[no se pudo leer el contenido]`); }
-  }
-  let summary = [staged && `## Cambios preparados\n${staged}`, working && `## Cambios sin preparar\n${working}`, ...untracked].filter(Boolean).join('\n\n');
-  if (summary.length > 32000) summary = `${summary.slice(0, 32000)}\n\n[diff truncado]`;
-  return { root, branch: status.branch, files: status.changes.map(change => ({ path: change.path, kind: change.kind, staged: change.staged, unstaged: change.unstaged })), diff: summary };
+  const stagedPatches=splitDiffPatchesByPath(stagedDiff),workingPatches=splitDiffPatchesByPath(workingDiff);
+  const manifest=changes.map(change=>`${change.kind==='untracked'?'Nuevo':change.kind==='deleted'?'Eliminado':change.kind==='added'?'Añadido':change.kind==='renamed'?'Renombrado':'Modificado'} · ${change.path}${change.staged&&change.unstaged?' (preparado y sin preparar)':change.staged?' (preparado)':change.unstaged?' (sin preparar)':''}`).join('\n');
+  const maxChars=28000,header=`Rama: ${status.branch}\nArchivos cambiados (${changes.length}):\n${manifest}\n\nDiff compacto, separado por archivo (solo líneas modificadas):\n`;
+  const budgetPerFile=Math.max(0,Math.floor((maxChars-header.length-500)/changes.length)-70);
+  const details=changes.map(change=>{
+    let detail='';
+    if(change.kind==='untracked'){
+      const absolute=path.resolve(root,change.path),relative=path.relative(root,absolute);
+      if(!relative.startsWith('..')&&!path.isAbsolute(relative))try{
+        const stat=fs.lstatSync(absolute);
+        if(stat.isSymbolicLink())detail=`Enlace simbólico a: ${fs.readlinkSync(absolute)}`;
+        else if(!stat.isFile()||stat.size>12000)detail='[Contenido omitido: archivo binario o mayor a 12 KB]';
+        else {const data=fs.readFileSync(absolute);detail=data.includes(0)?'[Contenido binario omitido]':data.toString('utf8');}
+      }catch{detail='[No se pudo leer el contenido del archivo]';}
+    }else{
+      detail=[change.staged?stagedPatches.get(change.path):'',change.unstaged?workingPatches.get(change.path):''].filter(Boolean).join('\n');
+    }
+    const label=`\n### ${change.path}\n`;
+    return label+(detail?detail.slice(0,budgetPerFile):'[Sin diff textual disponible]')+(detail.length>budgetPerFile?'\n[Detalle de este archivo resumido por límite de contexto]':'');
+  });
+  const summary=(header+details.join('\n')).slice(0,maxChars);
+  return {root,branch:status.branch,files:changes.map(change=>({path:change.path,kind:change.kind,staged:change.staged,unstaged:change.unstaged})),diff:summary};
 }
 
 async function readGitDiff(projectPath, filePath) {

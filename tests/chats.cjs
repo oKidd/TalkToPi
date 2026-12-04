@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 const { PassThrough, Writable } = require('node:stream');
 
-function harness(userData,projectPaths=[]) {
+function harness(userData,projectPaths=[],workerNeverReady=false) {
   let handler,activeWorker,copiedText='';
   const commands=[],prompts=[],starts=[],speechEvents=[];
   const ipcMain={handle:(name,callback)=>{if(name==='talk:command')handler=callback;}};
@@ -31,7 +31,8 @@ function harness(userData,projectPaths=[]) {
     if(args.some(a=>String(a).endsWith('worker.py'))){
       activeWorker=child;
       child.stdin=new Writable({write(buffer,_encoding,callback){if(JSON.parse(String(buffer)).type==='stop')queueMicrotask(()=>child.kill());callback();}});
-      queueMicrotask(()=>child.stdout.write(JSON.stringify({type:'ready',model:'small',device:'fake mic'})+'\n'));
+      queueMicrotask(()=>child.stdout.write(JSON.stringify({type:'model_ready',model:'small'})+'\n'));
+      if(!workerNeverReady)queueMicrotask(()=>child.stdout.write(JSON.stringify({type:'ready',model:'small',device:'fake mic'})+'\n'));
       return child;
     }
     child.stdin=new Writable({write(buffer,_encoding,callback){
@@ -172,6 +173,20 @@ test('una @mención con sufijo no despierta al agente de nombre parecido',async(
     await new Promise(r=>setTimeout(r,20));
     assert.ok(app.prompts.some(p=>p.args.includes(group.sessionIds[numbered.id])));
     assert.ok(!app.prompts.some(p=>p.args.includes(group.sessionIds[base.id])));
+    await app.invoke('leave');
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('la llamada conecta aunque el micrófono tarde en abrirse y no bloquea en Llamando',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-call-mic-'));
+  try{
+    const app=harness(dir,[],true);await app.ready();
+    const chat=(await app.invoke('status')).chats[0];
+    await app.invoke('chooseProject',{id:chat.id});
+    const status=await app.invoke('join');
+    assert.equal(status.connected,true);
+    assert.deepEqual(Array.from(status.participantIds),[chat.id]);
+    assert.equal(status.workerReady,false);
     await app.invoke('leave');
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
