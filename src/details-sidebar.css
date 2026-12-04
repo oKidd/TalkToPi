@@ -17,7 +17,6 @@
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   background: #15151b;
-  border-left: 1px solid #2d2a34;
   gap: 0;
 }
 .dm-details-heading {
@@ -72,6 +71,15 @@
   margin: 0;
   color: #f1edf5;
   font: 600 14px 'Space Grotesk', sans-serif;
+}
+.dm-details-profile .dm-details-group-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.dm-details-profile .details-group-kind-label {
+  font: 600 7px 'DM Sans', sans-serif;
+  letter-spacing: .35px;
 }
 .dm-details-profile span {
   position: relative;

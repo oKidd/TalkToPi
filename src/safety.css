@@ -10,6 +10,11 @@
 .onboarding-actions .delete-cancel { height: 36px; margin-left: auto; padding: 0 13px; }
 .onboarding-note { display: block; margin-top: 13px; color: #918a99; font-size: 9px; line-height: 1.5; }
 .tool-approval-overlay { z-index: 12000; }
+.tool-approval-confirm-overlay { z-index: 12001; }
+.always-allow-confirm-dialog { width: min(470px, calc(100vw - 32px)); }
+.always-allow-confirm-dialog>p { color: #c4bdca; font-size: 12px; line-height: 1.6; margin: 0 0 20px; }
+.tool-approval-always { height: 36px; padding: 0 14px; border: 1px solid #d1a742; border-radius: 8px; background: #c49a38; color: #211a0d; font: 700 12px 'DM Sans'; cursor: pointer; }
+.tool-approval-always:hover { background: #ddb64e; border-color: #e5c461; }
 .tool-approval-dialog { width: min(560px, calc(100vw - 32px)); }
 .tool-approval-dialog pre {
   max-height: min(38vh, 300px);

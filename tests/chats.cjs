@@ -9,10 +9,11 @@ const { PassThrough, Writable } = require('node:stream');
 
 function harness(userData,projectPaths=[]) {
   let handler,activeWorker;
-  const commands=[],prompts=[],starts=[];
+  const commands=[],prompts=[],starts=[],speechEvents=[];
   const ipcMain={handle:(name,callback)=>{if(name==='talk:command')handler=callback;}};
+  const autoUpdater=new EventEmitter();Object.assign(autoUpdater,{checkForUpdates:async()=>{},downloadUpdate:async()=>{},quitAndInstall:()=>{}});
   const app={getPath:()=>userData,getAppPath:()=>path.resolve(__dirname,'..'),isPackaged:false,whenReady:()=>Promise.resolve(),on:()=>{}};
-  class BrowserWindow {constructor(){this.webContents={send:(name,value)=>{if(name==='talk:speech'&&value.type==='play')queueMicrotask(()=>handler({},'playbackComplete',{id:value.id}));}};}loadURL(){}loadFile(){}isDestroyed(){return false;}}
+  class BrowserWindow {constructor(){this.webContents={send:(name,value)=>{if(name==='talk:speech'&&value.type==='play'){speechEvents.push(value);queueMicrotask(()=>handler({},'playbackComplete',{id:value.id,simultaneous:!!value.simultaneous}));}},once:()=>{}};}loadURL(){}loadFile(){}isDestroyed(){return false;}}
   function spawn(_exe,args,options){
     commands.push(args);starts.push({args,cwd:options?.cwd});
     const child=new EventEmitter();child.exitCode=null;child.killed=false;
@@ -48,8 +49,8 @@ function harness(userData,projectPaths=[]) {
     return child;
   }
   const source=fs.readFileSync(path.join(__dirname,'../electron/main.cjs'),'utf8');
-  vm.runInNewContext(source,{require:name=>name==='electron'?{app,BrowserWindow,ipcMain,dialog:{showOpenDialog:async()=>({canceled:false,filePaths:[projectPaths.shift()||process.cwd()]})}}:name==='node:child_process'?{spawn}:name==='./pi-runtime.cjs'?require('../electron/pi-runtime.cjs'):require(name),__dirname:path.join(__dirname,'../electron'),process,console,Buffer,setTimeout,clearTimeout,queueMicrotask});
-  return {ready:async()=>{for(let i=0;i<20&&!handler;i++)await new Promise(r=>setTimeout(r,0));assert.ok(handler);},invoke:(action,data)=>handler({},action,data),commands,prompts,starts,say:text=>activeWorker.stdout.write(JSON.stringify({type:'transcript',text})+'\n')};
+  vm.runInNewContext(source,{require:name=>name==='electron'?{app,BrowserWindow,ipcMain,dialog:{showOpenDialog:async()=>({canceled:false,filePaths:[projectPaths.shift()||process.cwd()]})}}:name==='electron-updater'?{autoUpdater}:name==='node:child_process'?{spawn}:name==='./pi-runtime.cjs'?require('../electron/pi-runtime.cjs'):name==='./git-status.cjs'?require('../electron/git-status.cjs'):require(name),__dirname:path.join(__dirname,'../electron'),process,console,Buffer,setTimeout,clearTimeout,queueMicrotask});
+  return {ready:async()=>{for(let i=0;i<20&&!handler;i++)await new Promise(r=>setTimeout(r,0));assert.ok(handler);},invoke:(action,data)=>handler({},action,data),commands,prompts,starts,speechEvents,say:text=>activeWorker.stdout.write(JSON.stringify({type:'transcript',text})+'\n')};
 }
 
 test('chats aislados: ID de sesión y mensajes conservados al reiniciar, sin llamar',async()=>{
@@ -58,7 +59,7 @@ test('chats aislados: ID de sesión y mensajes conservados al reiniciar, sin lla
     const otherProject=path.join(dir,'otro-proyecto');fs.mkdirSync(otherProject);
     const first=harness(dir,[process.cwd(),otherProject]);await first.ready();
     const starting=await first.invoke('status');
-    const initialChat=starting.chats[0];assert.ok(initialChat.sessionId);
+    const initialChat=starting.chats[0];assert.ok(initialChat.sessionId);assert.ok(Number.isFinite(initialChat.createdAt));assert.equal(initialChat.compactionCount,0);assert.equal(initialChat.messageCount,0);
     await first.invoke('chooseProject',{id:initialChat.id});
     await first.invoke('prompt',{chatId:initialChat.id,text:'Hola sin llamada'});
     await new Promise(r=>setTimeout(r,30));
@@ -89,6 +90,21 @@ test('chats aislados: ID de sesión y mensajes conservados al reiniciar, sin lla
     assert.equal((await second.invoke('history',{id:initialChat.id}))[1].text,'Respuesta real de Pi');
     assert.equal(restored.chats[0].project,otherProject);
     assert.equal((await second.invoke('history',{id:another.id}))[0].text,'Otro chat');
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('crear grupo seleccionando agentes sin iniciar una llamada',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-create-group-'));
+  try{
+    const projectOne=path.join(dir,'proyecto-uno'),projectTwo=path.join(dir,'proyecto-dos');fs.mkdirSync(projectOne);fs.mkdirSync(projectTwo);
+    const app=harness(dir,[projectOne,projectTwo]);await app.ready();
+    const first=(await app.invoke('status')).chats[0];await app.invoke('chooseProject',{id:first.id});
+    const second=(await app.invoke('createChat')).chats.find(chat=>chat.id!==first.id);assert.ok(second);await app.invoke('chooseProject',{id:second.id});
+    assert.equal((await app.invoke('status')).connected,false);
+    const created=await app.invoke('createGroup',{memberIds:[first.id,second.id],name:'Diseño'});
+    assert.equal(created.connected,false);assert.equal(created.groups.length,1);assert.equal(created.selectedId,created.groups[0].id);assert.equal(created.groups[0].name,'Diseño');
+    assert.deepEqual(Array.from(created.groups[0].memberIds),[first.id,second.id]);assert.ok(created.groups[0].sessionIds[first.id]);assert.ok(created.groups[0].sessionIds[second.id]);
+    await assert.rejects(app.invoke('createGroup',{memberIds:[first.id]}),/al menos dos agentes/);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -165,8 +181,12 @@ test('llamada con dos agentes reales: invitar, dirigir voz y salir sin perder ch
     assert.ok(two);
     await app.invoke('selectChat',{id:one.id});
     await app.invoke('join');
+    await new Promise(r=>setTimeout(r,20));
+    assert.ok(app.speechEvents.length>=1&&app.speechEvents.every(event=>event.simultaneous===true));
     assert.deepEqual(Array.from((await app.invoke('status')).participantIds),[one.id]);
     await app.invoke('invite',{id:two.id});
+    await new Promise(r=>setTimeout(r,20));
+    assert.ok(app.speechEvents.length>=2&&app.speechEvents.every(event=>event.simultaneous===true));
     assert.deepEqual(Array.from((await app.invoke('status')).participantIds),[one.id,two.id]);
     const group=(await app.invoke('status')).groups[0];
     assert.ok(group?.id);assert.equal((await app.invoke('status')).selectedId,group.id);

@@ -1,18 +1,29 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const autoUpdater=typeof app?.getVersion==='function'?require('electron-updater').autoUpdater:null;
 const { spawn } = require('node:child_process');
+const zlib = require('node:zlib');
+const { syncBuiltinESMExports } = require('node:module');
+if(typeof zlib.createZstdDecompress!=='function'){
+  zlib.createZstdDecompress=()=>{throw Error('Este runtime de Node no admite respuestas comprimidas en Zstandard.');};
+  syncBuiltinESMExports();
+}
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { StringDecoder } = require('node:string_decoder');
+const { pathToFileURL, fileURLToPath } = require('node:url');
 const os = require('node:os');
 const { resolvePiInvocation } = require('./pi-runtime.cjs');
+const { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary } = require('./git-status.cjs');
 
-let win, worker, workerReady = false, connected = false, dialing = false, muted = false, allowClose = false, closePromptOpen = false;
+let win, worker, workerReady = false, connected = false, dialing = false, muted = false, allowClose = false, closePromptOpen = false, alwaysAllowSensitiveActions = false;
+let appUpdate={status:'idle',currentVersion:typeof app?.getVersion==='function'?app.getVersion():'',version:'',percent:0,error:''};
 let chats = [], groups = [], selectedId = '', activeGroupId = '', participantIds = [], focusedId = '', deafenedIds = [], inputDevice = null, inputDevices = [];
 let voiceEngine = 'edge', whisperModel = 'small', modelPreference = '', activity = 'Listo', errorText = '', level = 0, generation = 0, speechId = 0, speechTimer, speechChatId = '';
 const clients = new Map(), starting = new Map(), groupPromptQueues = new Map(), privatePromptQueues = new Map(), pendingGroupMessages = new Map(), pendingApprovals = new Map();
 function resourceUsage(){const metrics=app.getAppMetrics(),cpuPercent=Math.min(100,Math.round(metrics.reduce((sum,item)=>sum+(item.cpu?.percentCPUUsage||0),0))),memory=metrics.reduce((sum,item)=>sum+(item.memory?.workingSetSize||0),0)*1024,total=os.totalmem();return {cpuPercent,memoryMB:Math.round(memory/1024/1024),memoryPercent:total?Math.min(100,Math.round(memory/total*100)):0};}
 const speechQueue = [];
+const simultaneousSpeechIds = new Map();
 const avatarColors=['#7254c8','#287f82','#3e69b5','#a44972','#b45d35','#668b3c','#397a9b','#9b4c4c','#8560a8','#9a7a2f'];
 const randomAgentColor=used=>{const available=avatarColors.filter(color=>!used.has(color));return available.length?available[Math.floor(Math.random()*available.length)]:avatarColors[Math.floor(Math.random()*avatarColors.length)];};
 const profiles = [
@@ -61,10 +72,12 @@ function newProfile(){
   return {name,voice:profile.voice,accent:profile.accent,pitch:profile.pitch};
 }
 function loadData(){
+  try{const settings=JSON.parse(fs.readFileSync(settingsFile(),'utf8'));alwaysAllowSensitiveActions=settings.allowSensitiveActionsAlways===true;}catch{alwaysAllowSensitiveActions=false;}
   try {
     const data=JSON.parse(fs.readFileSync(dataFile(),'utf8'));
     if(!Array.isArray(data.chats))throw Error('Datos inválidos');
     chats=data.chats.filter(c=>typeof c.id==='string'&&typeof c.sessionId==='string'&&typeof c.project==='string'&&Array.isArray(c.messages));
+    for(const chat of chats){if(!Number.isFinite(chat.createdAt)){const firstMessageTime=chat.messages.reduce((earliest,message)=>Number.isFinite(message?.time)?Math.min(earliest,message.time):earliest,Infinity);chat.createdAt=Number.isFinite(firstMessageTime)?firstMessageTime:null;}if(!Number.isInteger(chat.compactionCount)||chat.compactionCount<0)chat.compactionCount=0;}
     groups=(Array.isArray(data.groups)?data.groups:[]).filter(g=>typeof g.id==='string'&&Array.isArray(g.memberIds)&&Array.isArray(g.messages)&&g.sessionIds);
     for(const group of groups){group.cursors ||= {};group.color ||= '#7056c8';}
     const usedColors=new Set();let colorsChanged=false;for(const chat of chats){if(!avatarColors.includes(chat.color)||usedColors.has(chat.color)){chat.color=randomAgentColor(usedColors);colorsChanged=true;}usedColors.add(chat.color);}if(colorsChanged)persist();
@@ -76,15 +89,27 @@ function loadData(){
     if(fs.existsSync(dataFile())){const backup=dataFile()+'.corrupt-'+Date.now();fs.copyFileSync(dataFile(),backup);console.error('Se conservó una copia de los chats dañados en',backup,e);}
     let project='';try{project=JSON.parse(fs.readFileSync(settingsFile(),'utf8')).project||'';}catch{}
     const profile=newProfile();
-    chats=[{id:randomUUID(),sessionId:project?'talktopi-primary':randomUUID(),legacy:!!project,project,messages:[],color:randomAgentColor(new Set()),...profile}];
+    chats=[{id:randomUUID(),sessionId:project?'talktopi-primary':randomUUID(),legacy:!!project,project,messages:[],createdAt:Date.now(),compactionCount:0,color:randomAgentColor(new Set()),...profile}];
     selectedId=chats[0].id;persist();
   }
-  if(!chats.length){chats=[{id:randomUUID(),sessionId:randomUUID(),project:'',messages:[],color:randomAgentColor(new Set()),...newProfile()}];selectedId=chats[0].id;persist();}
+  if(!chats.length){chats=[{id:randomUUID(),sessionId:randomUUID(),project:'',messages:[],createdAt:Date.now(),compactionCount:0,color:randomAgentColor(new Set()),...newProfile()}];selectedId=chats[0].id;persist();}
 }
 function send(name, value){if(win&&!win.isDestroyed())win.webContents.send('talk:'+name,value);}
-function summaries(){return chats.map(c=>{const related=[...clients.values()].filter(item=>item.chat.id===c.id);const client=related.find(item=>item.busy)||clients.get(c.id);return {id:c.id,name:c.name,color:c.color||'#7254c8',role:c.role||'',project:c.project,sessionId:c.sessionId,voice:c.voice,accent:c.accent,pitch:c.pitch,busy:related.some(item=>item.busy),connected:related.some(item=>item.child.exitCode===null&&!item.child.killed),activity:client?.activity||'',model:client?.model||'',contextPercent:client?.contextPercent??c.contextPercent??null,compacting:!!client?.compacting,lastMessage:c.messages.at(-1)?.text||''};});}
-function groupSummaries(){return groups.map(g=>{const busyMemberIds=[...new Set([...clients.values()].filter(client=>client.group?.id===g.id&&client.busy).map(client=>client.chat.id))];return {id:g.id,name:g.name,icon:g.icon||'hash',color:g.color||'#7056c8',memberIds:g.memberIds,sessionIds:g.sessionIds,busyMemberIds,lastMessage:g.messages.at(-1)?.text||'',busy:busyMemberIds.length>0};});}
-function queuedPromptSummaries(){const items=[];for(const [key,queue] of privatePromptQueues){const client=clients.get(key);for(const item of queue)items.push({id:item.id,conversationId:client?.chat.id||key,agentName:client?.chat.name||'',text:item.text});}for(const [key,queue] of groupPromptQueues){const client=clients.get(key);for(const item of queue){const message=item.groupId&&groupById(item.groupId)?.messages.find(value=>value.id===item.messageId);items.push({id:item.messageId,conversationId:item.groupId,agentName:client?.chat.name||'',text:message?.text||pendingGroupMessages.get(item.messageId)?.text||''});}}return items;}
+function publishAppUpdate(patch){appUpdate={...appUpdate,...patch,currentVersion:typeof app?.getVersion==='function'?app.getVersion():''};send('app-update',appUpdate);}
+function checkForAppUpdate(){if(!appUpdate||!autoUpdater||!app.isPackaged)return;publishAppUpdate({status:'checking',error:''});autoUpdater.checkForUpdates().catch(error=>publishAppUpdate({status:'error',error:String(error?.message||error)}));}
+if(autoUpdater){
+  autoUpdater.autoDownload=false;
+  autoUpdater.autoInstallOnAppQuit=false;
+  autoUpdater.on('checking-for-update',()=>publishAppUpdate({status:'checking',error:''}));
+  autoUpdater.on('update-available',info=>publishAppUpdate({status:'available',version:info.version,percent:0,error:''}));
+  autoUpdater.on('update-not-available',()=>publishAppUpdate({status:'not-available',version:'',percent:0,error:''}));
+  autoUpdater.on('download-progress',progress=>publishAppUpdate({status:'downloading',percent:Math.max(0,Math.min(100,Math.round(progress.percent||0)))}));
+  autoUpdater.on('update-downloaded',info=>{publishAppUpdate({status:'downloaded',version:info.version,percent:100,error:''});setTimeout(()=>{allowClose=true;autoUpdater.quitAndInstall(false,true);},1200);});
+  autoUpdater.on('error',error=>publishAppUpdate({status:'error',error:String(error?.message||error)}));
+}
+function summaries(){return chats.map(c=>{const related=[...clients.values()].filter(item=>item.chat.id===c.id);const client=related.find(item=>item.busy)||clients.get(c.id);return {id:c.id,name:c.name,color:c.color||'#7254c8',role:c.role||'',project:c.project,sessionId:c.sessionId,voice:c.voice,accent:c.accent,pitch:c.pitch,createdAt:Number.isFinite(c.createdAt)?c.createdAt:null,compactionCount:Number.isInteger(c.compactionCount)?c.compactionCount:0,messageCount:c.messages.length,busy:related.some(item=>item.busy),connected:related.some(item=>item.child.exitCode===null&&!item.child.killed),activity:client?.activity||'',model:client?.model||'',contextPercent:client?.contextPercent??c.contextPercent??null,compacting:!!client?.compacting,lastMessage:c.messages.at(-1)?.text||'',lastMessageSender:c.messages.at(-1)?.who==='you'?'Tú':c.name};});}
+function groupSummaries(){return groups.map(g=>{const busyMemberIds=[...new Set([...clients.values()].filter(client=>client.group?.id===g.id&&client.busy).map(client=>client.chat.id))];const last=g.messages.at(-1);const sender=last?.who==='you'?'Tú':chatById(last?.agentId)?.name||last?.name||'';return {id:g.id,name:g.name,icon:g.icon||'hash',color:g.color||'#7056c8',memberIds:g.memberIds,sessionIds:g.sessionIds,busyMemberIds,lastMessage:last?.text||'',lastMessageSender:sender,busy:busyMemberIds.length>0};});}
+function queuedPromptSummaries(){const items=[];for(const [key,queue] of privatePromptQueues){const client=clients.get(key);for(const item of queue)items.push({id:item.id,conversationId:client?.chat.id||key,agentName:client?.chat.name||'',text:item.text,imageCount:item.images?.length||0});}for(const [key,queue] of groupPromptQueues){const client=clients.get(key);for(const item of queue){const message=item.groupId&&groupById(item.groupId)?.messages.find(value=>value.id===item.messageId);const pending=pendingGroupMessages.get(item.messageId);items.push({id:item.messageId,conversationId:item.groupId,agentName:client?.chat.name||'',text:message?.text||pending?.text||'',imageCount:message?.images?.length||pending?.images?.length||item.images?.length||0});}}return items;}
 function status(){return {chats:summaries(),groups:groupSummaries(),promptQueue:queuedPromptSummaries(),activePrompts:[...clients.values()].filter(client=>client.activePromptMessageId).map(client=>({id:client.activePromptMessageId,conversationId:client.group?.id||client.chat.id})),selectedId,activeGroupId,participantIds:[...participantIds],focusedId,deafenedIds:[...deafenedIds],speechChatId,connected,dialing,muted,workerReady,voiceEngine,whisperModel,modelPreference,inputDevice,inputDevices,level,activity,error:errorText};}
 function notify(){send('status',status());}
 function setActivity(text){activity=text;notify();}
@@ -97,13 +122,29 @@ function appendGroupMessage(group,who,text,agent,source,images,id){
   const message={id:id||randomUUID(),chatId:group.id,who,name:agent?.name||'Tú',agentId:agent?.id||null,text,time:Date.now(),...(source?{source}:{}),...(images?.length?{images}:{})};
   group.messages.push(message);persist();send('message',message);notify();return message;
 }
-function createGroup(){
-  const members=participantIds.map(chatById).filter(Boolean);
-  const group={id:randomUUID(),name:`Grupo · ${members.map(c=>c.name).join(', ')}`,icon:'hash',color:'#7056c8',memberIds:members.map(c=>c.id),messages:[],sessionIds:Object.fromEntries(members.map(c=>[c.id,randomUUID()])),cursors:{}};
-  groups.push(group);activeGroupId=group.id;selectedId=group.id;persist();notify();return group;
+function createGroup(memberIds=participantIds,name=''){
+  const ids=[...new Set(Array.isArray(memberIds)?memberIds:[])],members=ids.map(chatById);
+  if(ids.length<2||members.some(member=>!member))throw Error('Selecciona al menos dos agentes para crear un grupo');
+  const customName=String(name||'').trim();if(customName.length>60)throw Error('El nombre del grupo no puede superar 60 caracteres');
+  const group={id:randomUUID(),name:customName||`Grupo · ${members.map(c=>c.name).join(', ')}`,icon:'hash',color:'#7056c8',memberIds:members.map(c=>c.id),messages:[],sessionIds:Object.fromEntries(members.map(c=>[c.id,randomUUID()])),cursors:{}};
+  groups.push(group);if(connected)activeGroupId=group.id;selectedId=group.id;persist();notify();return group;
 }
 function piInvocation(args=[]){
-  return resolvePiInvocation({args,env:process.env,appRoot:app.getAppPath(),resourcesPath:process.resourcesPath,packaged:app.isPackaged,electronPath:process.execPath});
+  return resolvePiInvocation({args,env:{...process.env,TALKTOPI_APP_SETTINGS_FILE:settingsFile()},appRoot:app.getAppPath(),resourcesPath:process.resourcesPath,packaged:app.isPackaged,electronPath:process.execPath});
+}
+function piPackageDirectory(){
+  const packagePath=path.join('node_modules','@earendil-works','pi-coding-agent');
+  const candidates=app.isPackaged?[
+    path.join(process.resourcesPath,'app.asar.unpacked',packagePath),
+    path.join(app.getAppPath(),packagePath),
+  ]:[path.join(app.getAppPath(),packagePath)];
+  const directory=candidates.find(candidate=>fs.existsSync(path.join(candidate,'dist','index.js')));
+  if(!directory)throw Error('No se encontró el SDK de Pi incluido en TalkToPi. Reinstala la aplicación.');
+  return directory;
+}
+function setAlwaysAllowSensitiveActions(enabled){
+  const file=settingsFile();let settings={};try{const value=JSON.parse(fs.readFileSync(file,'utf8'));if(value&&typeof value==='object'&&!Array.isArray(value))settings=value;}catch{}
+  settings.allowSensitiveActionsAlways=!!enabled;fs.mkdirSync(path.dirname(file),{recursive:true});const temporary=file+'.tmp';fs.writeFileSync(temporary,JSON.stringify(settings,null,2),'utf8');fs.renameSync(temporary,file);alwaysAllowSensitiveActions=!!enabled;return alwaysAllowSensitiveActions;
 }
 function permissionExtensionPath(){return app.isPackaged?path.join(process.resourcesPath,'app.asar.unpacked','electron','permission-gate.mjs'):path.join(__dirname,'permission-gate.mjs');}
 function respondToolApproval(requestId,confirmed){
@@ -121,6 +162,17 @@ function command(client,type,data={},timeout=60000){
     client.child.stdin.write(JSON.stringify({id,type,...data})+'\n',err=>{if(err){clearTimeout(timer);client.pending.delete(id);reject(err);}});
   });
 }
+function formatToolActivity(client,toolName,args={}){
+  const name=String(toolName||'');const file=typeof args?.path==='string'?args.path:typeof args?.file_path==='string'?args.file_path:typeof args?.filePath==='string'?args.filePath:'';
+  if(file&&['read','edit','write'].includes(name)){
+    const display=path.isAbsolute(file)&&client.chat.project?path.relative(client.chat.project,file):file;
+    const short=display.replace(/\\/g,'/');const clipped=short.length>52?`…${short.slice(-49)}`:short;
+    return `${name==='read'?'Leyendo':name==='edit'?'Editando':'Escribiendo'} ${clipped}`;
+  }
+  if(name==='read')return 'Leyendo archivos';if(name==='edit')return 'Editando archivos';if(name==='write')return 'Escribiendo archivos';
+  if(name==='bash')return 'Ejecutando terminal';
+  return name?`Ejecutando ${name}`:'Pensando';
+}
 function updateContextUsage(client,message){
   const usage=message?.usage;if(!usage||!client.contextWindow)return;
   const used=Number(usage.input||0)+Number(usage.cacheRead||0)+Number(usage.cacheWrite||0);
@@ -137,11 +189,20 @@ function piRecord(client,r){
     r.success?p.resolve(r.data):p.reject(Error(r.error||'Pi rechazó el comando'));return;
   }
   if(clients.get(client.key)!==client)return;
-  if(r.type==='tool_execution_start'){client.activity=`Ejecutando ${r.toolName||'herramienta'}`;send('diagnostic',`${client.chat.name}: ${client.activity}`);notify();}
-  if(r.type==='compaction_start'){client.compacting=true;client.activity='Organizando contexto';notify();}
-  if(r.type==='compaction_end'||r.type==='auto_compaction_end'){client.compacting=false;notify();}
+  if(r.type==='tool_execution_start'){
+    client.activeTools ||= new Map();client.activeTools.set(r.toolCallId,{name:r.toolName,args:r.args});
+    client.activity=formatToolActivity(client,r.toolName,r.args);send('diagnostic',`${client.chat.name}: ${client.activity}`);notify();
+  }
+  if(r.type==='tool_execution_end'){
+    client.activeTools?.delete(r.toolCallId);const active=[...(client.activeTools?.values()||[])].at(-1);
+    client.activity=active?formatToolActivity(client,active.name,active.args):'Pensando';notify();
+  }
+  if(r.type==='message_start'&&r.message?.role==='assistant'&&!client.activeTools?.size){client.activity='Pensando';notify();}
+  if(r.type==='compaction_start'||r.type==='auto_compaction_start'){client.compacting=true;client.activity='Organizando contexto';notify();}
+  if(r.type==='compaction_end'||r.type==='auto_compaction_end'){if(client.compacting){client.chat.compactionCount=(Number.isInteger(client.chat.compactionCount)?client.chat.compactionCount:0)+1;persist();}client.compacting=false;notify();}
   if(r.type==='auto_retry_start'){client.activity='Reintentando respuesta';notify();}
   if(r.type==='message_end'&&r.message?.role==='assistant'){
+    if(!client.activeTools?.size)client.activity='Pensando';
     updateContextUsage(client,r.message);
     if(r.message.stopReason==='error')client.turnError=r.message.errorMessage||'El proveedor devolvió un error';
     const text=(r.message.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('\n').trim();
@@ -155,7 +216,7 @@ function piRecord(client,r){
       else appendMessage(client.chat,'pi',client.lastText);
       if(connected&&participantIds.includes(client.chat.id))enqueueSpeech(client.chat,client.lastText);
     }
-    client.lastText='';client.turnError='';client.activity='Listo';notify();resumeMic();
+    client.lastText='';client.turnError='';client.activeTools?.clear();client.activity='Listo';notify();resumeMic();
     if(client.group)runGroupPromptQueue(client);else runPrivatePromptQueue(client);
   }
 }
@@ -239,10 +300,10 @@ const greetingOptions=['¡Hola!','¡Buenas!','¡Ey!','¡Qué tal!','¡Hey!','¡S
 let greetingBag=[];
 function casualGreeting(){if(!greetingBag.length){greetingBag=[...greetingOptions];for(let i=greetingBag.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[greetingBag[i],greetingBag[j]]=[greetingBag[j],greetingBag[i]];}}return greetingBag.pop();}
 function resumeMic(){if(connected&&!muted&&!speechActive()&&(!participantBusy()||!!groupById(activeGroupId)))workerCommand('resume');}
-function speechActive(){return speechIdInProgress!==null||speechQueue.length>0;}
+function speechActive(){return speechIdInProgress!==null||speechQueue.length>0||simultaneousSpeechIds.size>0;}
 let speechIdInProgress=null;
 let speechGeneration=Promise.resolve();
-function stopSpeech(){clearTimeout(speechTimer);speechId++;speechIdInProgress=null;speechChatId='';speechQueue.length=0;send('speech',{type:'stop'});notify();}
+function stopSpeech(){clearTimeout(speechTimer);speechId++;speechIdInProgress=null;speechChatId='';speechQueue.length=0;simultaneousSpeechIds.clear();send('speech',{type:'stop'});notify();}
 function cleanSpeechText(text){
   return String(text||'')
     .replace(/```[^\n]*\n?/g,'').replace(/~~~[^\n]*\n?/g,'')
@@ -278,13 +339,17 @@ function splitSpeech(text,maxLength=430){
   }
   const last=remaining.join('').trim();if(last)chunks.push(last);return chunks;
 }
-function enqueueSpeech(chat,text,preGenerate=false){
+function enqueueSpeech(chat,text,preGeneratedAudio=null){
   if(!connected||!participantIds.includes(chat.id))return;
   const spoken=cleanSpeechText(text);if(!spoken)return;
-  for(const chunk of splitSpeech(spoken))speechQueue.push({chat,text:chunk,audioPromise:null});
+  splitSpeech(spoken).forEach((chunk,index)=>speechQueue.push({chat,text:chunk,audioPromise:index===0?preGeneratedAudio:null,preGenerated:index===0&&!!preGeneratedAudio}));
   pauseMic();if(speechIdInProgress===null)nextSpeech();
 }
 function prepareSpeech(item){
+  if(item.preGenerated){
+    item.preGenerated=false;
+    return Promise.resolve(item.audioPromise).then(audio=>{if(audio)return audio;item.audioPromise=null;return prepareSpeech(item);},()=>{item.audioPromise=null;return prepareSpeech(item);});
+  }
   if(!item.audioPromise){
     item.audioPromise=speechGeneration.then(()=>generateSpeech(item.chat,item.text));
     speechGeneration=item.audioPromise.catch(()=>{});
@@ -292,6 +357,17 @@ function prepareSpeech(item){
   return item.audioPromise;
 }
 function prefetchNextSpeech(){if(speechQueue.length)prepareSpeech(speechQueue[0]);}
+function playGreeting(chat,text,preGeneratedAudio){
+  if(!connected||!participantIds.includes(chat.id))return;
+  const id=++speechId,callGeneration=generation;simultaneousSpeechIds.set(id,chat.id);pauseMic();notify();
+  const release=()=>{if(!simultaneousSpeechIds.delete(id))return;if(speechIdInProgress===null&&!speechQueue.length)resumeMic();};
+  Promise.resolve(preGeneratedAudio).then(audio=>{
+    if(!audio){release();send('diagnostic',`No se pudo preparar el saludo de ${chat.name}`);return;}
+    if(callGeneration!==generation||!connected||!participantIds.includes(chat.id)){release();return;}
+    send('speech',{type:'play',id,chatId:chat.id,audio:audio.toString('base64'),pitch:chat.pitch,simultaneous:true});
+  }).catch(error=>{release();send('diagnostic',`No se pudo preparar el saludo de ${chat.name}: ${error.message||error}`);});
+}
+function finishSimultaneousSpeech(id){if(!simultaneousSpeechIds.delete(id))return;if(speechIdInProgress===null&&speechQueue.length)nextSpeech();else if(speechIdInProgress===null&&!speechQueue.length)resumeMic();}
 function nextSpeech(){
   if(!connected||speechIdInProgress!==null)return;
   const next=speechQueue.shift();if(!next){resumeMic();return;}
@@ -318,7 +394,7 @@ function validateImages(images){
 function runPrivatePromptQueue(client){
   const queue=privatePromptQueues.get(client.key);if(client.busy||!queue?.length)return;
   const item=queue.shift();if(!queue.length)privatePromptQueues.delete(client.key);
-  appendMessage(client.chat,'you',item.text,item.source,item.images,undefined,item.id);
+  if(!item.existing)appendMessage(client.chat,'you',item.text,item.source,item.images,undefined,item.id);
   client.busy=true;client.activePromptMessageId=item.id;client.lastText='';client.turnError='';client.activity='Pensando';errorText='';notify();
   command(client,'prompt',{message:item.text,...(item.images.length?{images:item.images}:{})}).then(result=>{
     if(result?.disposition==='handled'){client.busy=false;client.activePromptMessageId='';client.activity='Listo';notify();resumeMic();runPrivatePromptQueue(client);}
@@ -329,7 +405,14 @@ async function prompt(chatId,text,source='text',rawImages=[]){
   text=String(text||'').trim();const images=validateImages(rawImages);if((!text&&!images.length)||text.length>20000)throw Error('Mensaje vacío o demasiado largo');
   if(!text)text='¿Qué aparece en esta imagen?';
   const client=await ensurePi(chat);if(connected&&participantIds.includes(chat.id))pauseMic();
-  const queue=privatePromptQueues.get(client.key)||[];queue.push({id:randomUUID(),text,source,images});privatePromptQueues.set(client.key,queue);notify();runPrivatePromptQueue(client);
+  const queue=privatePromptQueues.get(client.key)||[];const id=randomUUID();queue.push({id,text,source,images});privatePromptQueues.set(client.key,queue);notify();runPrivatePromptQueue(client);
+}
+async function retryPrompt(chatId,messageId){
+  const chat=chatById(chatId);if(!chat)throw Error('Chat no encontrado');
+  const message=chat.messages.find(item=>item.id===messageId&&item.who==='you');if(!message)throw Error('Mensaje no encontrado');
+  const client=await ensurePi(chat);
+  if(client.activePromptMessageId===messageId||(privatePromptQueues.get(client.key)||[]).some(item=>item.id===messageId))return status();
+  const queue=privatePromptQueues.get(client.key)||[];queue.push({id:message.id,text:message.text,source:message.source,images:message.images||[],existing:true});privatePromptQueues.set(client.key,queue);notify();runPrivatePromptQueue(client);return status();
 }
 const mentionFor = chat => chat.name.replace(/\s+/g,'-');
 function mentionedAgents(group,text){
@@ -414,6 +497,7 @@ function endCall(){
 function removeParticipant(id){
   if(!participantIds.includes(id))return;
   if(speechChatId===id)stopSpeech();
+  for(const [speechId,chatId] of simultaneousSpeechIds)if(chatId===id){simultaneousSpeechIds.delete(speechId);send('speech',{type:'stop-one',id:speechId});}
   for(let i=speechQueue.length-1;i>=0;i--)if(speechQueue[i].chat.id===id)speechQueue.splice(i,1);
   participantIds=participantIds.filter(item=>item!==id);deafenedIds=deafenedIds.filter(item=>item!==id);
   if(focusedId===id)focusedId=participantIds[0]||'';
@@ -421,26 +505,36 @@ function removeParticipant(id){
 }
 async function join(){
   if(connected||dialing)return status();
-  const token=++generation;dialing=true;errorText='';setActivity('Llamando…');
+  const token=++generation,startedAt=Date.now();dialing=true;errorText='';setActivity('Llamando…');
   try{
     const group=groupById(selectedId);
     const members=group?group.memberIds.map(chatById):[chatById(selectedId)];
     if(members.some(c=>!c))throw Error('No se encontraron los agentes de la llamada');
+    const greetings=members.map(chat=>{let resolveAudio;const audioPromise=new Promise(resolve=>{resolveAudio=resolve;});return {chat,text:casualGreeting(),audioPromise,resolveAudio};});
+    let nextGreeting=0;
+    const voicePreparation=Promise.all(Array.from({length:Math.min(4,greetings.length)},async()=>{while(nextGreeting<greetings.length){const job=greetings[nextGreeting++];try{job.resolveAudio(await generateSpeech(job.chat,job.text));}catch{job.resolveAudio(null);}}}));
     await Promise.all(members.map(c=>ensurePi(c,group)));if(token!==generation)return status();
     await startWorker();if(token!==generation)return status();
-    const first=members[0];participantIds=[first.id];focusedId=first.id;activeGroupId=group?.id||'';connected=true;dialing=false;
+    const minRingMs=850,ringRemaining=minRingMs-(Date.now()-startedAt);if(ringRemaining>0)await new Promise(resolve=>setTimeout(resolve,ringRemaining));
+    await voicePreparation;
+    if(token!==generation)return status();
+    const first=members[0],firstGreeting=greetings[0];participantIds=[first.id];focusedId=first.id;activeGroupId=group?.id||'';connected=true;dialing=false;
     if(muted)pauseMic();setActivity('En llamada');
-    const greeting=casualGreeting();
-    if(group)appendGroupMessage(group,'pi',greeting,first,'greeting');
-    else appendMessage(first,'pi',greeting,'greeting');
-    enqueueSpeech(first,greeting,true);
+    if(group)appendGroupMessage(group,'pi',firstGreeting.text,first,'greeting');
+    else appendMessage(first,'pi',firstGreeting.text,'greeting');
+    playGreeting(first,firstGreeting.text,firstGreeting.audioPromise);
     notify();
-    for(const member of members.slice(1)){
-      await new Promise(resolve=>setTimeout(resolve,700));
-      if(token!==generation||!connected)return status();
-      participantIds.push(member.id);notify();
-      if(group){const greeting=casualGreeting();appendGroupMessage(group,'pi',greeting,member,'greeting');enqueueSpeech(member,greeting,true);}
-    }
+    const joiningMembers=members.slice(1);
+    for(let i=joiningMembers.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[joiningMembers[i],joiningMembers[j]]=[joiningMembers[j],joiningMembers[i]];}
+    const maxGap=Math.max(.2,Math.min(.45,1.8/Math.max(1,joiningMembers.length-1)));let arrivalOffset=0;
+    const arrivals=joiningMembers.map((member,index)=>{
+      arrivalOffset+=.2+Math.random()*(maxGap-.2);
+      return new Promise(resolve=>setTimeout(()=>{
+        if(token===generation&&connected){const job=greetings.find(item=>item.chat.id===member.id);participantIds.push(member.id);notify();if(group&&job){appendGroupMessage(group,'pi',job.text,member,'greeting');playGreeting(member,job.text,job.audioPromise);}}
+        resolve();
+      },Math.round(arrivalOffset*1000)));
+    });
+    await Promise.all(arrivals);
     return status();
   }catch(e){if(token!==generation)return status();endCall();fail(e.message);throw e;}
 }
@@ -448,6 +542,7 @@ async function invite(chatId){
   if(!connected)throw Error('Primero inicia una llamada');
   const chat=chatById(chatId);if(!chat)throw Error('Contacto no encontrado');
   if(participantIds.includes(chatId))return status();
+  const greeting=casualGreeting(),greetingAudio=generateSpeech(chat,greeting).catch(()=>null);
   await ensurePi(chat);if(!connected||participantIds.includes(chatId))return status();
   participantIds.push(chatId);focusedId=chatId;
   let group=groupById(activeGroupId);
@@ -458,10 +553,17 @@ async function invite(chatId){
     }
     selectedId=group.id;persist();notify();
   }
-  const greeting=casualGreeting();
   appendGroupMessage(group,'pi',greeting,chat,'greeting');
-  enqueueSpeech(chat,greeting,true);
+  playGreeting(chat,greeting,greetingAudio);
   return status();
+}
+function deleteGroup(groupId){
+  const group=groupById(groupId);if(!group)throw Error('Grupo no encontrado');
+  for(const [key,queue] of groupPromptQueues){const removed=queue.filter(item=>item.groupId===groupId);for(const item of removed)pendingGroupMessages.delete(item.messageId);const next=queue.filter(item=>item.groupId!==groupId);if(next.length)groupPromptQueues.set(key,next);else groupPromptQueues.delete(key);}
+  groups=groups.filter(item=>item.id!==groupId);
+  if(activeGroupId===groupId)activeGroupId='';
+  if(selectedId===groupId)selectedId=chats[0]?.id||groups[0]?.id||'';
+  persist();notify();return status();
 }
 function deleteChat(chatId){
   const chat=chatById(chatId);if(!chat)throw Error('Agente no encontrado');
@@ -474,12 +576,63 @@ function deleteChat(chatId){
 }
 function createChat(){
   const current=chatById(selectedId)||chatById(groupById(selectedId)?.memberIds[0]);const profile=newProfile();
-  const chat={id:randomUUID(),sessionId:randomUUID(),project:current?.project||'',messages:[],color:randomAgentColor(new Set(chats.map(item=>item.color))),...profile};
+  const chat={id:randomUUID(),sessionId:randomUUID(),project:current?.project||'',messages:[],createdAt:Date.now(),compactionCount:0,color:randomAgentColor(new Set(chats.map(item=>item.color))),...profile};
   chats.push(chat);selectedId=chat.id;persist();notify();return status();
 }
 const knownPiProviders=[['openai-codex','OpenAI Codex'],['openai','OpenAI API'],['anthropic','Anthropic'],['github-copilot','GitHub Copilot'],['google','Google Gemini'],['openrouter','OpenRouter'],['mistral','Mistral'],['deepseek','DeepSeek'],['xai','xAI'],['groq','Groq']];
-function runPi(args,timeout=15000){return new Promise((resolve,reject)=>{const invocation=piInvocation(args);const child=spawn(invocation.command,invocation.args,{env:invocation.env,windowsHide:true,stdio:['ignore','pipe','pipe']});let out='',err='';const timer=setTimeout(()=>{child.kill();reject(Error('Pi tardó demasiado en responder'));},timeout);child.stdout.on('data',chunk=>out+=String(chunk));child.stderr.on('data',chunk=>err+=String(chunk));child.on('error',error=>{clearTimeout(timer);reject(Error(`No se pudo iniciar Pi: ${error.message}`));});child.on('close',code=>{clearTimeout(timer);if(code!==0&&code!==1)return reject(Error(err.trim()||'Pi terminó con error'));resolve({out,err,code});});});}
+function runPi(args,timeout=15000,cwd){return new Promise((resolve,reject)=>{const invocation=piInvocation(args);const child=spawn(invocation.command,invocation.args,{cwd,env:invocation.env,windowsHide:true,stdio:['ignore','pipe','pipe']});let out='',err='';const timer=setTimeout(()=>{child.kill();reject(Error('Pi tardó demasiado en responder'));},timeout);child.stdout.on('data',chunk=>out+=String(chunk));child.stderr.on('data',chunk=>err+=String(chunk));child.on('error',error=>{clearTimeout(timer);reject(Error(`No se pudo iniciar Pi: ${error.message}`));});child.on('close',code=>{clearTimeout(timer);if(code!==0&&code!==1)return reject(Error(err.trim()||'Pi terminó con error'));resolve({out,err,code});});});}
+async function generateGitCommitMessage(chat){
+  const snapshot=await readGitChangeSummary(chat.project);
+  const directory=piPackageDirectory(),entry=path.join(directory,'dist','index.js');
+  const [{ModelRuntime},{SettingsManager},{getAgentDir}]=await Promise.all([
+    import(pathToFileURL(entry).href),
+    import(pathToFileURL(path.join(directory,'dist','core','settings-manager.js')).href),
+    import(pathToFileURL(path.join(directory,'dist','config.js')).href),
+  ]);
+  const agentDir=getAgentDir(),settings=SettingsManager.create(chat.project,agentDir);
+  const configuredModel=[...clients.values()].find(client=>client.chat.id===chat.id)?.model||modelPreference;
+  const defaultProvider=settings.getDefaultProvider(),defaultModel=settings.getDefaultModel();
+  const defaultRef=defaultModel?(defaultModel.includes('/')?defaultModel:defaultProvider?`${defaultProvider}/${defaultModel}`:''):'';
+  const runtime=await ModelRuntime.create({authPath:path.join(agentDir,'auth.json'),modelsPath:path.join(agentDir,'models.json'),refreshOnCreate:false});
+  try{
+    const available=await runtime.getAllAvailable();
+    const findModel=ref=>{if(!ref)return undefined;const separator=ref.indexOf('/');if(separator<1)return available.find(model=>model.id===ref);const provider=ref.slice(0,separator),id=ref.slice(separator+1);return available.find(model=>model.provider===provider&&model.id===id);};
+    const model=configuredModel?findModel(configuredModel):(findModel(defaultRef)||available[0]);
+    if(configuredModel&&!model)throw Error(`El modelo actual (${configuredModel}) no está disponible. Comprueba la autenticación de Pi.`);
+    if(!model)throw Error('No hay un modelo disponible. Conecta una cuenta de proveedor en Pi.');
+    const files=snapshot.files.map(file=>`${file.kind==='untracked'?'A':file.kind==='deleted'?'D':file.kind==='added'?'A':'M'} ${file.path}`).join('\n');
+    const prompt=`Eres ${chat.name}, el agente seleccionado para este proyecto.${chat.role?` Tu rol es: ${chat.role}.`:''} Redacta un mensaje general de commit breve y específico, en español, en modo imperativo y en una sola línea (máximo 72 caracteres). No incluyas comillas, Markdown ni explicaciones. Describe únicamente cambios que aparezcan en el diff; si encaja, usa un prefijo convencional como feat:, fix: o refactor:.\n\nRama: ${snapshot.branch}\nArchivos modificados:\n${files}\n\nDiff real:\n${snapshot.diff||'[No hay diff textual disponible; usa los nombres y estados de archivo.]'}`;
+    const response=await runtime.completeSimple(model,{messages:[{role:'user',content:prompt}]},{maxTokens:120,signal:AbortSignal.timeout(60000)});
+    const text=Array.isArray(response.content)?response.content.filter(part=>part?.type==='text'&&typeof part.text==='string').map(part=>part.text).join('').trim():'';
+    const message=text.replace(/^```[^\n]*\n?/,'').replace(/\n?```$/,'').split(/\r?\n/).map(line=>line.trim()).find(Boolean)?.replace(/^(?:mensaje de commit|commit)\s*:\s*/i,'').replace(/^['"`]|['"`]$/g,'').trim();
+    if(!message){const detail=response.errorMessage||response.diagnostics?.map(item=>item.error?.message).filter(Boolean).join('; ');throw Error(detail?`El modelo no pudo redactar el commit: ${detail}`:`El modelo ${model.provider}/${model.id} respondió sin texto (estado: ${response.stopReason}).`);}
+    return message.slice(0,500);
+  }finally{await runtime.settleCredentialWrites().catch(()=>{});}
+}
 async function providerAuthStatus(){return Promise.all(knownPiProviders.map(async([provider,name])=>{try{const {out}=await runPi(['auth','check','--provider',provider,'--json']);const result=JSON.parse(out);return {provider,name,status:result.status==='ready'?'ready':result.status==='invalid'?'invalid':'not_ready'};}catch{return {provider,name,status:'unavailable'};}}));}
+let codexUsageCache=null,codexUsageCheckedAt=0;
+async function codexPlanLimits(){
+  if(codexUsageCache&&Date.now()-codexUsageCheckedAt<60000)return codexUsageCache;
+  const unavailable=(status,message)=>{codexUsageCache={status,message,primary:null,secondary:null,fetchedAt:Date.now()};codexUsageCheckedAt=Date.now();return codexUsageCache;};
+  let runtime;
+  try{
+    const directory=piPackageDirectory(),entry=path.join(directory,'dist','index.js');
+    const [{ModelRuntime},{getAgentDir}]=await Promise.all([import(pathToFileURL(entry).href),import(pathToFileURL(path.join(directory,'dist','config.js')).href)]);
+    runtime=await ModelRuntime.create({authPath:path.join(getAgentDir(),'auth.json'),modelsPath:null,refreshOnCreate:false});
+    const auth=await runtime.getAuth('openai-codex',{minOAuthValidityMs:60000}),token=auth?.auth?.apiKey;
+    if(!token)return unavailable('not-connected','OpenAI Codex no está conectado en Pi.');
+    const payload=JSON.parse(Buffer.from(token.split('.')[1]||'','base64url').toString('utf8'));
+    const accountId=payload?.['https://api.openai.com/auth']?.chatgpt_account_id;
+    if(typeof accountId!=='string'||!accountId)return unavailable('unavailable','La cuenta Codex no incluye un identificador de uso compatible.');
+    const response=await fetch('https://chatgpt.com/backend-api/wham/usage',{headers:{authorization:`Bearer ${token}`,'chatgpt-account-id':accountId,accept:'application/json',originator:'pi'},signal:AbortSignal.timeout(12000)});
+    if(!response.ok)return unavailable('unavailable',`OpenAI no devolvió los límites (HTTP ${response.status}).`);
+    const data=await response.json(),rate=data?.rate_limit;
+    const normalize=window=>{if(!window||!Number.isFinite(Number(window.used_percent)))return null;return {usedPercent:Math.max(0,Math.min(100,Number(window.used_percent))),resetAt:Number.isFinite(Number(window.reset_at))?Number(window.reset_at)*1000:null,resetAfterSeconds:Number.isFinite(Number(window.reset_after_seconds))?Number(window.reset_after_seconds):null,windowSeconds:Number.isFinite(Number(window.limit_window_seconds))?Number(window.limit_window_seconds):null};};
+    const primary=normalize(rate?.primary_window),secondary=normalize(rate?.secondary_window);
+    if(!primary&&!secondary)return unavailable('unavailable','La respuesta de OpenAI no contiene ventanas de uso reconocidas.');
+    codexUsageCache={status:'ready',message:'',primary,secondary,fetchedAt:Date.now()};codexUsageCheckedAt=Date.now();return codexUsageCache;
+  }catch(error){return unavailable('unavailable',`No se pudo consultar Codex: ${String(error?.message||error).slice(0,180)}`);}finally{if(runtime)await runtime.settleCredentialWrites().catch(()=>{});}
+}
 async function listAvailableModels(){
   const invocation=piInvocation(['--list-models']);
   const child=spawn(invocation.command,invocation.args,{env:invocation.env,windowsHide:true,stdio:['ignore','pipe','pipe']});
@@ -558,7 +711,7 @@ function requestWindowClose(){
   if(closePromptOpen)return;closePromptOpen=true;send('confirm-close',{agents:busyAgents});
 }
 function createWindow(){
-  win=new BrowserWindow({width:1120,height:760,minWidth:760,minHeight:560,frame:false,title:'TalkToPi',backgroundColor:'#111318',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+  win=new BrowserWindow({width:1320,height:760,minWidth:760,minHeight:560,frame:false,title:'TalkToPi',backgroundColor:'#111318',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
   allowClose=false;closePromptOpen=false;
   win.on?.('close',event=>{if(allowClose)return;event.preventDefault();void requestWindowClose();});
   win.webContents.on?.('before-input-event',(event,input)=>{
@@ -568,6 +721,7 @@ function createWindow(){
     else if(input.key==='-'||input.key==='Subtract'||input.code==='NumpadSubtract'||input.code==='Minus'&&!input.shift){event.preventDefault();win.webContents.setZoomLevel(Math.max(-3,zoom-0.5));}
     else if(input.key==='0'||input.code==='Digit0'||input.code==='Numpad0'){event.preventDefault();win.webContents.setZoomLevel(0);}
   });
+  win.webContents.once?.('did-finish-load',checkForAppUpdate);
   if(!app.isPackaged)win.loadURL('http://127.0.0.1:5173');else win.loadFile(path.join(__dirname,'../dist/index.html'));
 }
 app.whenReady().then(()=>{
@@ -580,16 +734,32 @@ app.whenReady().then(()=>{
       case 'window:cancel-close':closePromptOpen=false;return;
       case 'window:confirm-close':allowClose=true;closePromptOpen=false;win?.close();return;
       case 'status':return status();
+      case 'appUpdateStatus':return appUpdate;
+      case 'downloadAppUpdate':{
+        if(!app.isPackaged)throw Error('Las actualizaciones solo están disponibles en la versión instalada.');
+        if(appUpdate.status!=='available'&&!(appUpdate.status==='error'&&appUpdate.version))throw Error('No hay una actualización lista para descargar.');
+        publishAppUpdate({status:'downloading',percent:0,error:''});
+        try{await autoUpdater.downloadUpdate();return appUpdate;}catch(error){publishAppUpdate({status:'error',error:String(error?.message||error)});throw error;}
+      }
+      case 'quitForAppUpdate':allowClose=true;app.quit();return true;
       case 'exportDataBackup':return exportDataBackup();
       case 'importDataBackup':return importDataBackup();
       case 'history':{const group=groupById(data?.id);if(group)return group.messages;const chat=chatById(data?.id);if(!chat)throw Error('Chat no encontrado');if(chat.legacy&&!chat.messages.length&&chat.project)await ensurePi(chat);return chat.messages;}
       case 'createChat':return createChat();
+      case 'createGroup':{if(connected||dialing)throw Error('Cuelga la llamada antes de crear un grupo');createGroup(data?.memberIds,data?.name);return status();}
       case 'deleteChat':return deleteChat(data?.id);
+      case 'deleteGroup':return deleteGroup(data?.id);
       case 'selectChat':if(!chatById(data?.id)&&!groupById(data?.id))throw Error('Chat no encontrado');selectedId=data.id;persist();notify();return status();
       case 'renameGroup':{const group=groupById(data?.id);if(!group)throw Error('Grupo no encontrado');const name=String(data?.name||'').trim();if(!name||name.length>60)throw Error('El nombre debe tener entre 1 y 60 caracteres');group.name=name;persist();notify();return status();}
       case 'setGroupIcon':{const group=groupById(data?.id);if(!group)throw Error('Grupo no encontrado');const icon=String(data?.icon||'');if(!['hash','users','bot','code','cpu','rocket','sparkles','heart','terminal','gamepad','palette','wrench'].includes(icon))throw Error('Icono de grupo no válido');group.icon=icon;persist();notify();return status();}
       case 'setGroupColor':{const group=groupById(data?.id);if(!group)throw Error('Grupo no encontrado');const color=String(data?.color||'');if(!['#7056c8','#287f82','#3e69b5','#a44972','#b45d35','#668b3c','#397a9b','#9b4c4c','#8560a8','#9a7a2f'].includes(color))throw Error('Color de grupo no válido');group.color=color;persist();notify();return status();}
       case 'setAgentRole':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');const role=String(data?.role||'').trim();if(role.length>300)throw Error('El rol no puede superar 300 caracteres');if([...clients.values()].some(client=>client.chat.id===chat.id&&client.busy)||participantIds.includes(chat.id)||[...starting.keys()].some(key=>key===chat.id||key.endsWith(`:${chat.id}`)))throw Error('Espera a que el agente termine y salga de la llamada para cambiar su rol');for(const [key,client] of clients)if(client.chat.id===chat.id){clients.delete(key);client.child.kill();}chat.role=role;persist();notify();return status();}
+      case 'openProjectFolder':{const chat=chatById(data?.id);if(!chat?.project)throw Error('Este chat no tiene una carpeta de proyecto');if(!fs.existsSync(chat.project)||!fs.statSync(chat.project).isDirectory())throw Error('La carpeta del proyecto ya no existe');const error=await shell.openPath(chat.project);if(error)throw Error(error);return true;}
+      case 'gitStatus':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)return {available:false,reason:'Este agente todavía no tiene una carpeta de proyecto.'};return readGitStatus(chat.project);}
+      case 'gitAction':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)throw Error('Este agente todavía no tiene una carpeta de proyecto.');const result=await runGitAction(chat.project,String(data?.action||''),data||{});send('diagnostic',`Git · ${chat.name}: ${String(data?.action||'')}`);return result;}
+      case 'gitDiff':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)throw Error('Este agente todavía no tiene una carpeta de proyecto.');return readGitDiff(chat.project,String(data?.path||''));}
+      case 'gitGenerateCommitMessage':{const chat=chatById(data?.id);if(!chat)throw Error('Chat no encontrado');if(!chat.project)throw Error('Este chat todavía no tiene una carpeta de proyecto.');return generateGitCommitMessage(chat);}
+      case 'openImageLocation':{const value=String(data?.path||'').trim();if(!value||value.length>4096)throw Error('Ruta de imagen no válida');if(/^https?:\/\//i.test(value)){await shell.openExternal(value);return true;}let localPath;if(path.isAbsolute(value))localPath=value;else if(value.startsWith('file://'))localPath=fileURLToPath(value);else throw Error('Solo se pueden abrir rutas locales o enlaces HTTP/HTTPS');if(!fs.existsSync(localPath))throw Error('La ruta de la imagen ya no existe');shell.showItemInFolder(localPath);return true;}
       case 'chooseProject':{
         const chat=chatById(data?.id||selectedId);if(!chat)throw Error('Chat no encontrado');
         const canChange=()=>!dialing&&!(connected&&participantIds.includes(chat.id))&&![...starting.keys()].some(key=>key===chat.id||key.endsWith(`:${chat.id}`))&&![...clients.values()].some(client=>client.chat.id===chat.id&&client.busy);
@@ -605,6 +775,7 @@ app.whenReady().then(()=>{
         persist();notify();return status();
       }
       case 'prompt':return groupById(data?.chatId)?groupPrompt(data.chatId,data?.text,'text',data?.images):prompt(data?.chatId,data?.text,'text',data?.images);
+      case 'retryPrompt':return retryPrompt(data?.chatId,data?.messageId);
       case 'cancelQueuedPrompt':{const id=String(data?.id||'');if(!id)throw Error('Prompt no válido');for(const [key,queue] of privatePromptQueues){const next=queue.filter(item=>item.id!==id);if(next.length)privatePromptQueues.set(key,next);else privatePromptQueues.delete(key);}for(const [key,queue] of groupPromptQueues){const next=queue.filter(item=>item.messageId!==id);if(next.length)groupPromptQueues.set(key,next);else groupPromptQueues.delete(key);}if(![...groupPromptQueues.values()].some(queue=>queue.some(item=>item.messageId===id)))pendingGroupMessages.delete(id);notify();return status();}
       case 'interrupt':return interrupt(data?.chatId,data?.agentId);
       case 'join':return join();
@@ -622,6 +793,7 @@ app.whenReady().then(()=>{
       case 'whisperModel':{const model=data?.model;if(!['tiny','base','small','medium','large-v3'].includes(model))throw Error('Modelo Whisper no válido');whisperModel=model;persist();notify();return status();}
       case 'availableModels':return listAvailableModels();
       case 'providerAuthStatus':return providerAuthStatus();
+      case 'codexPlanLimits':return codexPlanLimits();
       case 'whisperRuntimeStatus':return whisperRuntimeStatus();
       case 'setupWhisperRuntime':return setupWhisperRuntime();
       case 'piLogin':{
@@ -636,8 +808,10 @@ app.whenReady().then(()=>{
       case 'modelPreference':{const model=String(data?.model||'');if(model&&!model.includes('/'))throw Error('Modelo de Pi no válido');if([...clients.values()].some(client=>client.busy))throw Error('Espera a que terminen los agentes antes de cambiar el modelo');modelPreference=model;for(const [key,client] of clients){clients.delete(key);client.child.kill();}persist();notify();return status();}
       case 'mute':muted=!!data?.muted;persist();if(muted)pauseMic();else resumeMic();notify();return status();
       case 'toolApprovalResponse':return {ok:respondToolApproval(String(data?.id||''),!!data?.confirmed)};
+      case 'getAlwaysAllowSensitiveActions':return alwaysAllowSensitiveActions;
+      case 'setAlwaysAllowSensitiveActions':return setAlwaysAllowSensitiveActions(!!data?.enabled);
       case 'resources':return resourceUsage();
-      case 'playbackComplete':finishSpeech(data?.id);return status();
+      case 'playbackComplete':if(data?.simultaneous)finishSimultaneousSpeech(data?.id);else finishSpeech(data?.id);return status();
       default:throw Error('Acción no permitida');
     }
   });

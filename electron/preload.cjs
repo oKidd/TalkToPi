@@ -1,5 +1,5 @@
 const { contextBridge, ipcRenderer } = require('electron');
-const allowed = new Set(['status','message','history','speech','level','activity','diagnostic','confirm-close','tool-approval','tool-approval-resolved']);
+const allowed = new Set(['status','message','history','speech','level','activity','diagnostic','confirm-close','tool-approval','tool-approval-resolved','app-update']);
 contextBridge.exposeInMainWorld('talk', {
   invoke: (action, data) => ipcRenderer.invoke('talk:command', action, data),
   on: (name, callback) => {

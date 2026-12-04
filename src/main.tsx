@@ -11,6 +11,8 @@ import './multi-agent.css';
 import './scrollbars.css';
 import './animations.css';
 import './details-sidebar.css';
+import './agent-stats.css';
+import './resource-panel.css';
 import './safety.css';
 import './runtime-setup.css';
 

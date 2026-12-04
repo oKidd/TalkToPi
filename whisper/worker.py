@@ -17,6 +17,7 @@ def main():
     try:
         import numpy as np
         import sounddevice as sd
+        from audio_devices import list_input_devices
         from faster_whisper import WhisperModel
         model = WhisperModel(os.environ.get('TALKTOPI_WHISPER_MODEL', 'small'), device='cpu', compute_type='int8', cpu_threads=2)
     except Exception as exc:
@@ -59,7 +60,7 @@ def main():
             emit('error', message=f'Micrófono: {exc}')
             stream = None
     emit('model_ready', model='small')
-    emit('devices', items=[{'id': i, 'name': item['name']} for i, item in enumerate(sd.query_devices()) if item['max_input_channels'] > 0])
+    emit('devices', items=list_input_devices(sd))
     retry = 0
     while True:
         try:
