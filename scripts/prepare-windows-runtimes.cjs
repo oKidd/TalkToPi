@@ -35,7 +35,7 @@ async function preparePython() {
   const requirementsHash = require('node:crypto').createHash('sha256').update(fs.readFileSync(path.join(ROOT, 'whisper', 'requirements.txt'))).digest('hex');
   try {
     const prepared = JSON.parse(fs.readFileSync(stamp, 'utf8'));
-    if (prepared.python === PYTHON_VERSION && prepared.requirementsHash === requirementsHash && fs.existsSync(path.join(destination, 'python.exe')) && fs.existsSync(path.join(destination, 'Lib', 'site-packages', 'faster_whisper'))) {
+    if (prepared.python === PYTHON_VERSION && prepared.requirementsHash === requirementsHash && fs.existsSync(path.join(destination, 'python.exe')) && fs.existsSync(path.join(destination, 'Lib', 'site-packages', 'moonshine_voice'))) {
       console.log('Python portátil ya está preparado.');
       return;
     }
@@ -54,7 +54,7 @@ async function preparePython() {
   const python = path.join(destination, 'python.exe');
   run(python, [bootstrap, '--disable-pip-version-check']);
   run(python, ['-m', 'pip', 'install', '--disable-pip-version-check', '--no-cache-dir', '--only-binary=:all:', '--target', path.join(destination, 'Lib', 'site-packages'), '-r', path.join(ROOT, 'whisper', 'requirements.txt')]);
-  run(python, ['-c', 'import numpy, sounddevice, faster_whisper, gtts, edge_tts; from pycaw.pycaw import AudioUtilities; print("Python y dependencias de TalkToPi listas")']);
+  run(python, ['-c', 'import numpy, sounddevice, soundfile, moonshine_voice, gtts, edge_tts; from pycaw.pycaw import AudioUtilities; print("Python y dependencias de TalkToPi listas")']);
   fs.writeFileSync(path.join(destination, '.talktopi-runtime.json'), JSON.stringify({python:PYTHON_VERSION,requirementsHash},null,2));
   fs.rmSync(archive, { force: true });
   fs.rmSync(bootstrap, { force: true });

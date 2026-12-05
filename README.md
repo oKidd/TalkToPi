@@ -1,10 +1,43 @@
 # TalkToPi
 
-App de escritorio para tener chats privados y llamadas de voz con agentes Pi en tus proyectos. Pi se ejecuta en modo RPC en la carpeta de cada chat, con tu modelo y credenciales configurados en Pi (sin Groq).
+> **Chats privados y llamadas de voz con agentes Pi, directamente en tus proyectos.**
+>
+> Aplicación de escritorio: cada chat ejecuta Pi en modo RPC dentro de su carpeta de proyecto, con el modelo y las credenciales que ya tengas configurados en Pi. **Sin Groq.**
 
-## Ejecutar
+![Plataforma: Windows x64](https://img.shields.io/badge/plataforma-Windows%20x64-0078D4?style=for-the-badge&logo=windows&logoColor=white)
+![Agentes: Pi RPC](https://img.shields.io/badge/agentes-Pi%20RPC-6C5CE7?style=for-the-badge)
+![Voz: Moonshine Voice](https://img.shields.io/badge/voz-Moonshine%20Voice-00A884?style=for-the-badge)
 
-Para desarrollar: Node.js 22.19 o superior; Python 3.10–3.12 y Git son necesarios si quieres probar voz y Control de versiones en modo desarrollo. Pi CLI se incluye como dependencia. En desarrollo puedes sobrescribir Pi con `PI_EXE_PATH` y Python con `TALKTOPI_PYTHON`.
+---
+
+## ✨ Qué puedes hacer
+
+| 💬 Chats | 👥 Grupos | 🎙️ Llamadas | 🗂️ Proyectos |
+|:--|:--|:--|:--|
+| Conversa en privado con cada agente, incluso fuera de una llamada. | Invita a varios agentes y dirige los mensajes con menciones. | Habla con transcripción local y escucha las respuestas por turnos. | Asigna una carpeta de trabajo independiente a cada agente. |
+
+## 📚 Contenido
+
+- [Puesta en marcha](#-puesta-en-marcha)
+- [Chats y sesiones](#-chats-y-sesiones)
+- [Llamadas y voz](#-llamadas-y-voz)
+- [Copias de seguridad y configuración inicial](#-copias-de-seguridad-y-configuración-inicial)
+- [Requisitos y notas](#-requisitos-y-notas)
+
+---
+
+## 🚀 Puesta en marcha
+
+### Requisitos para desarrollo
+
+- **Node.js 22.19 o superior**
+- **Python 3.10–3.12** y **Git**, si quieres probar voz y Control de versiones en desarrollo
+- Pi CLI, incluido como dependencia
+
+> [!TIP]
+> En desarrollo puedes indicar otras ubicaciones con `PI_EXE_PATH` y `TALKTOPI_PYTHON`.
+
+### Instalar y ejecutar
 
 ```sh
 npm install
@@ -13,29 +46,72 @@ python -m venv .venv
 npm run electron:dev
 ```
 
-`npm run build` verifica TypeScript y genera la interfaz. `npm run dist:win` prepara automáticamente un Python portátil con las dependencias de voz y Git portátil, y crea el instalador Windows NSIS en `release/` con Pi incluido. La preparación necesita conexión a internet durante la compilación, pero no requiere tener Python ni Git instalados en el equipo de compilación. El instalador no necesita que el usuario instale esas herramientas.
+### Comandos útiles
 
-## Chats y sesiones
+| Comando | Resultado |
+|:--|:--|
+| `npm run build` | Verifica TypeScript y genera la interfaz. |
+| `npm run dist:win` | Prepara los componentes y crea el instalador Windows NSIS en `release/`. |
 
-- **+** junto a «Mensajes directos» agrega otro agente con nombre y perfil de voz propios. Cada contacto tiene su propio **ID de sesión Pi**, carpeta de proyecto y chat personal (solo tú y ese agente). Puedes escribirle sin estar en una llamada.
-- Los chats personales, grupos, mensajes, IDs y opciones de audio se guardan en `chats.json` dentro del directorio de datos de TalkToPi de Electron. Los archivos de sesión Pi nuevos se guardan bajo `sessions/` en ese mismo directorio. Cada grupo guarda **un ID de sesión por agente**, separado de su chat personal. No borres esa carpeta si quieres conservarlos. En «Detalles» puedes ver los IDs.
-- Puedes cambiar la carpeta de un agente desde **Proyecto de…**, incluso si ya tiene mensajes: sal de su llamada y espera a que termine de responder. Su historial visible y, en sesiones nuevas, su ID de sesión Pi se conservan; TalkToPi reinicia sus procesos de Pi en la carpeta nueva. En un grupo, abre **Proyectos del grupo → Detalles** y elige la carpeta de cada agente por separado. El chat inicial heredado (`talktopi-primary`) es la excepción: al cambiar su carpeta se crea una nueva sesión Pi, aunque sus mensajes visibles se conservan.
-- Los agentes usan Pi RPC y pueden ejecutar herramientas y modificar archivos. La carpeta del chat es su directorio de trabajo, **no un sandbox**: Pi hereda los permisos de Windows de TalkToPi. TalkToPi pide autorización para comandos de terminal potencialmente destructivos y escrituras fuera del proyecto, pero esto no sustituye un sandbox del sistema. Ejecuta TalkToPi como usuario normal y verifica las acciones.
+La compilación del instalador requiere conexión a internet, pero no necesitas tener Python ni Git instalados en el equipo de compilación: se preparan un Python portátil con las dependencias de voz y un Git portátil. El instalador incluye Pi y no requiere que quien lo instale configure esas herramientas por separado.
 
-## Llamadas
+---
 
-Puedes iniciar una llamada desde cualquier chat. Mientras Pi y Faster Whisper cargan aparece «Llamando…» y suena el tono; solo al estar listos se detiene, suena el efecto de entrada y saluda el agente. Puedes cancelar la llamada. El efecto de salida suena al colgar.
+## 💬 Chats y sesiones
 
-Al **invitar un segundo agente** se crea un grupo guardado aparte de los chats personales. El grupo puede seguir usándose por texto después de colgar y se puede volver a llamar desde su chat. Los mosaicos muestran solo participantes reales; sacarlos de la llamada no elimina el grupo ni sus historiales. La llamada tiene vista ampliada y vista con chat debajo.
+- Pulsa **+** junto a «Mensajes directos» para agregar un agente con nombre y perfil de voz propios. Cada contacto tiene su **ID de sesión Pi**, su carpeta de proyecto y su chat personal. Puedes escribirle sin iniciar una llamada.
+- Los chats personales, grupos, mensajes, IDs y opciones de audio se guardan en `chats.json`, dentro del directorio de datos de TalkToPi de Electron. Los archivos de sesión Pi nuevos se guardan en `sessions/`. Cada grupo conserva un **ID de sesión por agente**, separado de su chat personal. No borres esa carpeta si quieres conservar las sesiones. En «Detalles» puedes consultar los IDs.
+- Puedes cambiar la carpeta de un agente desde **Proyecto de…**, incluso si ya tiene mensajes. Primero sal de su llamada y espera a que termine de responder. Se conservan el historial visible y, en sesiones nuevas, el ID de sesión Pi; TalkToPi reinicia los procesos de Pi en la nueva carpeta.
+- En un grupo, abre **Proyectos del grupo → Detalles** para elegir la carpeta de cada agente por separado. El chat inicial heredado (`talktopi-primary`) es una excepción: cambiarle la carpeta crea una nueva sesión Pi, aunque conserva los mensajes visibles.
 
-En el **chat grupal**, `@Luna` dirige el mensaje a Luna; para nombres numerados usa `@Luna-2` (en «Detalles» puedes pulsar la mención para insertarla). Varias menciones piden respuesta a varios agentes. Sin `@`, responde el mosaico seleccionado o el primer agente del grupo. Todos los mensajes y respuestas se guardan en el grupo; cuando un agente recibe su siguiente turno, se le entrega el historial compartido que aún no ha visto. **No se hacen llamadas al modelo para agentes no mencionados**, para ahorrar tokens. En el chat personal los mensajes solo van a su agente y no se muestran los del grupo.
+> [!CAUTION]
+> La carpeta del chat es el directorio de trabajo de Pi, **no un sandbox**. Los agentes pueden ejecutar herramientas y modificar archivos, y Pi hereda los permisos de Windows de TalkToPi. La autorización para comandos potencialmente destructivos y escrituras fuera del proyecto no sustituye un sandbox del sistema. Ejecuta TalkToPi como usuario normal y verifica las acciones.
 
-**Toca un mosaico para dirigirle la voz**; también puedes empezar diciendo «Luna, …» u «Oye Luna, …». Whisper transcribe y TalkToPi inserta automáticamente `@Luna` en el mensaje visible del grupo. Cada Pi recibe una instrucción de identidad con el nombre permanente de su chat. Si varios agentes responden, sus voces se reproducen por turnos.
+---
 
-La transcripción usa Faster Whisper `small` local; el micrófono se pausa mientras un participante trabaja o habla para evitar eco. La detección inicial de voz se basa en un umbral de energía, por lo que el ruido ambiente puede producir falsos positivos. En «Dispositivos de audio» eliges el micrófono y la salida; la salida se usa para los sonidos y las voces.
+## 🎙️ Llamadas y voz
 
-Cada chat conserva el nombre, voz española y pitch asignados al crearlo. Se distribuyen primero las 8 voces Edge Neural distintas; después se reutilizan solo con tonos suaves distintos (**0,96×, 0,98×, 1×, 1,02× y 1,04×**). Ni la pareja voz+pitch ni la pareja acento+pitch se repiten entre chats nuevos; al agotarse las combinaciones se muestra un aviso. Puedes cambiar el motor a Google gTTS, que solo ofrece variantes de acento, no voces de actores diferentes. El texto hablado se envía al servicio online elegido para sintetizar el audio. Se hablan hasta 450 caracteres de cada respuesta; el texto completo queda en el chat. La distribución actual del instalador está configurada para Windows x64. El instalador incluye Python y las dependencias de voz, y usa Git portátil para el panel de Control de versiones. No hace falta instalar estas herramientas ni tener permisos de administrador. Faster Whisper descarga el modelo elegido cuando se usa por primera vez, por lo que la primera transcripción requiere conexión a internet y espacio en disco. Las voces Edge/Google también necesitan conexión; para conversar se requiere además una cuenta de proveedor configurada en Pi. Iniciar un proyecto puede requerir sus herramientas de desarrollo propias (por ejemplo Node, Cargo o Go), que TalkToPi no instala.
+### Durante una llamada
 
-## Copias de seguridad y configuración inicial
+Puedes iniciar una llamada desde cualquier chat. Mientras Pi y Moonshine Voice cargan aparece «Llamando…» y suena el tono; cuando están listos, se detiene el tono, suena el efecto de entrada y saluda el agente. Puedes cancelar la llamada. Al colgar suena el efecto de salida.
 
-En el primer inicio aparece una guía para conectar un proveedor, preparar voz/transcripción y elegir un proyecto. Las credenciales de proveedor se administran en Pi y quedan en este dispositivo. En **Configuración → Datos y copias** puedes exportar chats y grupos a JSON o restaurarlos; antes de restaurar, TalkToPi conserva automáticamente una copia de los datos actuales.
+Al **invitar un segundo agente** se crea un grupo independiente de los chats personales. Puedes seguir usando el grupo por texto después de colgar y volver a llamarlo desde su chat. Los mosaicos muestran solo a los participantes reales; sacar a alguien de la llamada no elimina el grupo ni sus historiales. La llamada ofrece vista ampliada y vista con chat debajo.
+
+### Dirigir mensajes a los agentes
+
+En el chat grupal, `@Luna` dirige el mensaje a Luna. Para nombres numerados usa `@Luna-2`; en «Detalles» puedes pulsar una mención para insertarla. Varias menciones solicitan respuesta de varios agentes. Sin `@`, responde el mosaico seleccionado o el primer agente del grupo.
+
+Todos los mensajes y respuestas quedan guardados en el grupo. Cuando llega su siguiente turno, cada agente recibe el historial compartido que todavía no ha visto. **Los agentes no mencionados no generan llamadas al modelo**, lo que ahorra tokens. En un chat personal, los mensajes solo se envían a su agente y no se muestran los del grupo.
+
+### Hablar con el micrófono
+
+> **Toca un mosaico para dirigirle la voz.** También puedes empezar diciendo «Luna, …» u «Oye Luna, …».
+
+Moonshine Voice transcribe y TalkToPi inserta automáticamente `@Luna` en el mensaje visible del grupo. Cada Pi recibe una instrucción de identidad con el nombre permanente de su chat. Si varios agentes responden, sus voces se reproducen por turnos.
+
+La transcripción de llamadas se procesa localmente con Moonshine Voice y el idioma elegido en los ajustes. Si Moonshine no admite ese idioma, TalkToPi avisa y usa español. El micrófono se pausa mientras un participante trabaja o habla para evitar eco. La detección inicial de voz usa un umbral de energía, así que el ruido ambiente puede causar falsos positivos.
+
+En **Dispositivos de audio** puedes elegir micrófono y salida; la salida se usa tanto para sonidos como para voces.
+
+### Voces y síntesis
+
+Cada chat conserva el nombre, la voz española y el pitch asignados al crearlo. Se distribuyen primero las **8 voces Edge Neural** distintas; después se reutilizan con variaciones suaves de tono (**0,96×, 0,98×, 1×, 1,02× y 1,04×**). No se repiten entre chats nuevos ni la pareja voz+pitch ni la pareja acento+pitch; cuando se agotan las combinaciones, se muestra un aviso.
+
+También puedes cambiar el motor a Google gTTS, que ofrece variantes de acento, no voces de actores diferentes. El texto hablado se envía al servicio online elegido para sintetizar el audio. Se reproducen hasta **450 caracteres** de cada respuesta; el texto completo permanece en el chat.
+
+---
+
+## 💾 Copias de seguridad y configuración inicial
+
+En el primer inicio aparece una guía para conectar un proveedor, preparar voz y transcripción, y elegir un proyecto. Las credenciales del proveedor se administran en Pi y permanecen en este dispositivo.
+
+En **Configuración → Datos y copias** puedes exportar chats y grupos a JSON o restaurarlos. Antes de restaurar, TalkToPi guarda automáticamente una copia de los datos actuales.
+
+---
+
+## ℹ️ Requisitos y notas
+
+- La distribución actual del instalador está configurada para **Windows x64**. Incluye Python, las dependencias de voz y Git portátil; no hace falta instalar esas herramientas ni tener permisos de administrador.
+- Moonshine Voice descarga el modelo español la primera vez que se usa; ese primer inicio requiere internet y espacio en disco. Los pesos españoles se distribuyen bajo una licencia comunitaria no comercial: revisa sus condiciones antes de redistribuirlos.
+- Las voces Edge y Google también requieren conexión. Para conversar necesitas, además, una cuenta de proveedor configurada en Pi.
+- Iniciar un proyecto puede requerir herramientas propias de desarrollo —por ejemplo, Node, Cargo o Go— que TalkToPi no instala.

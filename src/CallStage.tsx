@@ -35,6 +35,7 @@ type Props = {
 };
 export default function CallStage({agents,selfName,selfColor,selfPhoto,agentPhotos={},groupCall=false,showExpandButton=true,callHeight,minCallHeight,onCallHeightChange,focusedId,deafenedIds,speechChatId,activity,muted,level,agentVolumes,onSetAgentVolume,onToggleDeaf,focus,chatOpen=false,onFocus,onRemove,onMute,selfDeafened,onSelfDeaf,onInvite,onLeave}:Props){
   const [contextMenu,setContextMenu]=useState<{id:string;x:number;y:number}|null>(null);
+  const [liveMicLevel,setLiveMicLevel]=useState(level);
   const cardRefs=useRef(new Map<string,HTMLElement>());
   const previousRects=useRef(new Map<string,DOMRect>());
   const previousView=useRef({focus,chatOpen});
@@ -42,6 +43,8 @@ export default function CallStage({agents,selfName,selfColor,selfPhoto,agentPhot
   const stageSection=useRef<HTMLElement>(null);
   const controlsRef=useRef<HTMLDivElement>(null);
   const participantKey=agents.map(agent=>agent.id).join('|');
+  useEffect(()=>setLiveMicLevel(level),[level]);
+  useEffect(()=>window.talk.on('level',(value:number)=>setLiveMicLevel(Number.isFinite(value)?Math.max(0,value):0)),[]);
   useLayoutEffect(()=>{
     const viewport=stageViewport.current;if(!viewport)return;
     let frame=0;const measure=()=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{const controlScale=Math.max(.92,Math.min(1,.92+(viewport.clientHeight-150)*.00072));controlsRef.current?.style.setProperty('--controls-scale',String(controlScale));});};
@@ -74,7 +77,7 @@ export default function CallStage({agents,selfName,selfColor,selfPhoto,agentPhot
         <span className="private-tile-state">{speechChatId===agent.id?'Hablando':agent.busy?(agent.activity&&agent.activity!=='Listo'?agent.activity:'Pensando'):deafenedIds.includes(agent.id)?'Ensordecido':'Escuchando'}</span>
         <span className="private-tile-model" title={agent.model}>{agent.model}</span>
       </article>)}
-      <article ref={node=>{if(node)cardRefs.current.set('self',node);else cardRefs.current.delete('self');}} className={`private-call-tile self ${!muted&&level>.008?'is-speaking':''}`} style={{'--tile-color':selfColor,viewTransitionName:'call-self'} as React.CSSProperties}>
+      <article ref={node=>{if(node)cardRefs.current.set('self',node);else cardRefs.current.delete('self');}} className={`private-call-tile self ${!muted&&liveMicLevel>.008?'is-speaking':''}`} style={{'--tile-color':selfColor,viewTransitionName:'call-self'} as React.CSSProperties}>
         <div className="private-avatar self-avatar" style={{backgroundColor:selfColor,...(selfPhoto?{backgroundImage:`url("${selfPhoto}")`,backgroundSize:'cover',backgroundPosition:'center'}:{})}}>{!selfPhoto&&(selfName.trim().charAt(0).toUpperCase()||'T')}</div><span className="private-tile-label">{selfName}</span>
         <span className="private-tile-state">{muted?'Micrófono silenciado':activity.includes('hablando')?'Micrófono en pausa':'En llamada'}</span>
         <span className="private-tile-mic">{muted?<MicOff size={15}/>:<Mic size={15}/>}</span>

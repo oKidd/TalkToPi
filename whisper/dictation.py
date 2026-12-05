@@ -1,31 +1,31 @@
-"""Transcribe a short TalkToPi voice dictation with the configured local Whisper model."""
-import json
+"""Transcribe a short audio file with the local Moonshine Voice model."""
 import os
 import sys
+from contextlib import redirect_stdout
 
 
 def main():
     if len(sys.argv) < 2:
         raise ValueError("Falta el archivo de audio que se va a transcribir.")
-    from faster_whisper import WhisperModel
+    import soundfile as sf
+    import numpy as np
+    from moonshine_voice import Transcriber, get_model_for_language
 
-    model_name = os.environ.get("TALKTOPI_WHISPER_MODEL", "small")
-    model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=2)
-    segments, _ = model.transcribe(
-        sys.argv[1],
-        language="es",
-        beam_size=3,
-        vad_filter=True,
-        condition_on_previous_text=False,
-        initial_prompt="Conversación en español. TalkToPi, Pi, Whisper, agentes, llamada, chat.",
-    )
-    text = " ".join(segment.text.strip() for segment in segments).strip()
-    print(json.dumps({"text": text}, ensure_ascii=False))
+    language = os.environ.get("TALKTOPI_DICTATION_LANGUAGE", "es").split("-")[0].lower()
+    with redirect_stdout(sys.stderr):
+        model_path, model_arch = get_model_for_language(language)
+        model = Transcriber(model_path, model_arch)
+    try:
+        samples, sample_rate = sf.read(sys.argv[1], dtype="float32", always_2d=False)
+        if samples.ndim > 1:
+            samples = samples.mean(axis=1)
+        if sample_rate != 16000:
+            raise ValueError("El audio debe estar muestreado a 16 kHz.")
+        transcript = model.transcribe_without_streaming(np.asarray(samples, dtype=np.float32).tolist(), sample_rate=sample_rate)
+        print(" ".join(line.text.strip() for line in transcript.lines).strip())
+    finally:
+        model.close()
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as error:
-        print(json.dumps({"error": str(error)}, ensure_ascii=False))
-        raise SystemExit(1)
+    main()

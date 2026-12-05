@@ -58,8 +58,9 @@ export default function GitSourcePanel({ chatId, project, isGroup, leftOffset, o
   useEffect(()=>{
     let active=true;
     if(isGroup||!chatId||!project){setStatus(null);setError('');setLoading(false);return()=>{active=false;};}
-    void refresh(()=>active);const timer=window.setInterval(()=>void refresh(()=>active),4000);
-    return()=>{active=false;window.clearInterval(timer);};
+    const sync=()=>{if(active&&document.visibilityState!=='hidden')void refresh(()=>active);};
+    sync();const timer=window.setInterval(sync,4000);document.addEventListener('visibilitychange',sync);
+    return()=>{active=false;window.clearInterval(timer);document.removeEventListener('visibilitychange',sync);};
   },[refresh,isGroup,chatId,project]);
   useEffect(()=>{setCommitMessage('');setCommitAwaitingPush(false);setSelection(null);setHistoryLimit(12);},[chatId]);
   useEffect(()=>{if(!selection)return;const escape=(event:KeyboardEvent)=>{if(event.key==='Escape')setSelection(null);};window.addEventListener('keydown',escape);return()=>window.removeEventListener('keydown',escape);},[selection]);

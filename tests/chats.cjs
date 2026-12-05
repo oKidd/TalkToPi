@@ -15,7 +15,7 @@ function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverMode
   const app={getPath:()=>userData,getAppPath:()=>path.resolve(__dirname,'..'),isPackaged:false,whenReady:()=>Promise.resolve(),on:()=>{}};
   class BrowserWindow extends EventEmitter {constructor(){super();this.destroyed=false;windows.push(this);this.webContents={send:(name,value)=>{if(name==='talk:speech'&&value.type==='play'){speechEvents.push(value);queueMicrotask(()=>handler({},'playbackComplete',{id:value.id,simultaneous:!!value.simultaneous}));}},once:()=>{}};}loadURL(){}loadFile(){}show(){}focus(){}close(){this.destroyed=true;this.emit('closed');}isDestroyed(){return this.destroyed;}}
   function spawn(_exe,args,options){
-    commands.push(args);starts.push({args,cwd:options?.cwd});
+    commands.push(args);starts.push({args,cwd:options?.cwd,env:options?.env});
     const child=new EventEmitter();child.exitCode=null;child.killed=false;
     child.stdout=new PassThrough();child.stderr=new PassThrough();if(options?.shell)projectChildren.push(child);
     child.kill=()=>{if(child.exitCode!==null)return;child.killed=true;child.exitCode=0;child.emit('exit',0);};
@@ -220,27 +220,37 @@ test('el destino de una llamada grupal no cambia al seleccionar otro chat durant
     const two=(await app.invoke('createChat')).chats.find(chat=>chat.id!==one.id);
     await app.invoke('createGroup',{memberIds:[one.id,two.id],name:'Grupo de prueba'});
     const group=(await app.invoke('status')).groups.find(item=>item.name==='Grupo de prueba');assert.ok(group);
-    const joining=app.invoke('join');
+    const joining=app.invoke('join',{language:'en'});
     assert.equal((await app.invoke('status')).dialingTargetId,group.id);
     await app.invoke('selectChat',{id:one.id});
     assert.equal((await app.invoke('status')).dialingTargetId,group.id);
     await joining;
+    assert.equal(app.starts.find(item=>item.args.some(arg=>String(arg).endsWith('worker.py')))?.env?.TALKTOPI_TRANSCRIPTION_LANGUAGE,'en');
     assert.equal((await app.invoke('status')).activeGroupId,group.id);
     await app.invoke('leave');
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
-test('la llamada conecta sin esperar a Whisper ni a que el micrófono se abra',async()=>{
+test('la llamada conecta sin esperar a Moonshine Voice ni a que el micrófono se abra',async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-call-mic-'));
   try{
     const app=harness(dir,[],true,true);await app.ready();
     const chat=(await app.invoke('status')).chats[0];
     await app.invoke('chooseProject',{id:chat.id});
-    const status=await app.invoke('join');
+    const status=await app.invoke('join',{language:'fr'});
     assert.equal(status.connected,true);
+    assert.match(status.error,/no admite francés; se usará español/i);
+    assert.equal(app.starts.find(item=>item.args.some(arg=>String(arg).endsWith('worker.py')))?.env?.TALKTOPI_TRANSCRIPTION_LANGUAGE,'es');
     assert.deepEqual(Array.from(status.participantIds),[chat.id]);
     assert.equal(status.workerReady,false);
+    let callEvent=(await app.invoke('history',{id:chat.id})).find(message=>message.who==='call');
+    assert.equal(callEvent.call.endedAt,null);
+    assert.equal(callEvent.call.initiator,'Tú');
     await app.invoke('leave');
+    callEvent=(await app.invoke('history',{id:chat.id})).find(message=>message.who==='call');
+    assert.ok(Number.isFinite(callEvent.call.endedAt));
+    assert.equal(callEvent.time,callEvent.call.endedAt);
+    assert.ok(callEvent.call.durationMs>=0);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 

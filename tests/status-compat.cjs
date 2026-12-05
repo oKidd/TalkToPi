@@ -31,3 +31,11 @@ test('mensajes antiguos incompletos no rompen la vista de llamada',()=>{
   assert.ok(Number.isFinite(messages[0].time));
   assert.equal(messages[0].images,undefined);
 });
+
+test('los eventos de llamada se conservan al normalizar el historial del chat',()=>{
+  const call={initiator:'Riley',startedAt:1000,endedAt:3601000,durationMs:3600000};
+  const [message]=normalizeMessages('chat',[{id:'call-1',chatId:'chat',who:'call',name:'Riley',text:'Llamada finalizada',time:1000,call}]);
+  assert.equal(message.who,'call');
+  assert.equal(message.name,'Riley');
+  assert.deepEqual(JSON.parse(JSON.stringify(message.call)),call);
+});

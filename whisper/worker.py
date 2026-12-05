@@ -10,27 +10,32 @@ for stream in (sys.stdin, sys.stdout, sys.stderr):
     if hasattr(stream, 'reconfigure'):
         stream.reconfigure(encoding='utf-8', errors='replace')
 
+output_lock = threading.Lock()
 def emit(kind, **data):
-    print(json.dumps({'type': kind, **data}, ensure_ascii=False), flush=True)
-
-def transcript_prompt():
-    try:
-        names = json.loads(os.environ.get('TALKTOPI_AGENT_NAMES', '[]'))
-    except (TypeError, ValueError):
-        names = []
-    names = [str(name) for name in names if isinstance(name, str) and name.strip()]
-    vocabulary = f" Nombres de agentes: {', '.join(names)}." if names else ''
-    return 'Conversación en español. TalkToPi, Pi, Whisper, agentes, llamada, chat.' + vocabulary
+    with output_lock:
+        print(json.dumps({'type': kind, **data}, ensure_ascii=False), flush=True)
 
 def main():
     try:
         import numpy as np
         import sounddevice as sd
         from audio_devices import list_input_devices
-        from faster_whisper import WhisperModel
-        model = WhisperModel(os.environ.get('TALKTOPI_WHISPER_MODEL', 'small'), device='cpu', compute_type='int8', cpu_threads=2)
+        from moonshine_voice import Transcriber, get_model_for_language, supported_languages
+        from contextlib import redirect_stdout
+        language = os.environ.get('TALKTOPI_TRANSCRIPTION_LANGUAGE', 'es').split('-')[0].lower()
+        if language not in supported_languages():
+            language = 'es'
+        with redirect_stdout(sys.stderr):
+            model_path, model_arch = get_model_for_language(language, on_progress=lambda fraction, filename: None)
+            model = Transcriber(model_path, model_arch, update_interval=0.5)
+        try:
+            names = json.loads(os.environ.get('TALKTOPI_AGENT_NAMES', '[]'))
+            names = [str(name).strip() for name in names if isinstance(name, str) and name.strip()]
+            if names: model.set_context(', '.join(names), max_terms=min(64, len(names)))
+        except (TypeError, ValueError):
+            pass
     except Exception as exc:
-        emit('error', message=f'Whisper: {exc}')
+        emit('error', message=f'Moonshine Voice: {exc}')
         return 2
     commands = queue.Queue()
     def receive():
@@ -39,7 +44,8 @@ def main():
             except ValueError: pass
         commands.put({'type':'stop'})
     threading.Thread(target=receive, daemon=True).start()
-    frames = queue.Queue(maxsize=32)
+    # Keep up to one minute buffered while Moonshine performs synchronous inference.
+    frames = queue.Queue(maxsize=600)
     stream = None
     enabled = True
     device = int(os.environ['TALKTOPI_INPUT_DEVICE']) if os.environ.get('TALKTOPI_INPUT_DEVICE') else None
@@ -47,11 +53,35 @@ def main():
     silence = 0
     voiced = 0
     noise_floor = .001
-    last_level = 0
+    level_lock = threading.Lock()
+    latest_level = [0.0, 0.0]
+    level_stop = threading.Event()
     def capture(data, count, timing, status):
         if enabled:
-            try: frames.put_nowait(data[:, 0].copy())
+            block = data[:, 0]
+            rms = float(np.sqrt(np.mean(np.square(block))))
+            with level_lock:
+                latest_level[0] = rms
+                latest_level[1] = time.monotonic()
+            try: frames.put_nowait(block.copy())
             except queue.Full: pass
+    def publish_level():
+        speaking = False
+        above = below = 0
+        while not level_stop.wait(.1):
+            with level_lock:
+                rms, captured_at = latest_level
+            if not enabled or time.monotonic() - captured_at > .25:
+                rms = 0.0
+            if rms >= .012:
+                above += 1; below = 0
+                if above >= 2: speaking = True
+            elif rms < .007:
+                below += 1; above = 0
+                if below >= 2: speaking = False
+            else:
+                above = below = 0
+            emit('level', rms=round(rms, 4) if speaking and enabled else 0.0)
     def clear():
         nonlocal voice, silence, voiced
         voice = []
@@ -64,12 +94,13 @@ def main():
         try:
             stream = sd.InputStream(device=device, samplerate=16000, channels=1, dtype='float32', blocksize=1600, callback=capture)
             stream.start()
-            emit('ready', device=str(sd.query_devices(device, 'input')['name']), model='small')
+            emit('ready', device=str(sd.query_devices(device, 'input')['name']), model='small', language=os.environ.get('TALKTOPI_TRANSCRIPTION_LANGUAGE', 'es'))
         except Exception as exc:
             emit('error', message=f'Micrófono: {exc}')
             stream = None
-    emit('model_ready', model='small')
+    emit('model_ready', model='small', language=os.environ.get('TALKTOPI_TRANSCRIPTION_LANGUAGE', 'es'))
     emit('devices', items=list_input_devices(sd))
+    threading.Thread(target=publish_level, daemon=True).start()
     retry = 0
     while True:
         try:
@@ -77,14 +108,19 @@ def main():
                 cmd = commands.get_nowait()
                 kind = cmd.get('type')
                 if kind == 'stop':
+                    level_stop.set()
                     if stream: stream.close()
+                    model.close()
                     return 0
                 if kind in ('pause','mute'):
                     enabled = False
+                    with level_lock: latest_level[0] = 0.0
+                    emit('level', rms=0.0)
                     clear()
                     if stream: stream.close(); stream = None
                 if kind == 'resume':
                     clear()
+                    with level_lock: latest_level[0] = 0.0
                     enabled = True
                     retry = 0
                 if kind == 'device':
@@ -99,9 +135,6 @@ def main():
         except queue.Empty: continue
         if not enabled: continue
         rms = float(np.sqrt(np.mean(np.square(block))))
-        if time.monotonic() - last_level > .2:
-            emit('level', rms=round(rms, 4))
-            last_level = time.monotonic()
         threshold = max(.004, noise_floor * 3)
         if not voice and rms < threshold:
             noise_floor = .98 * noise_floor + .02 * rms
@@ -111,13 +144,15 @@ def main():
             voiced += 1
             silence = 0
         else: silence += 1
-        if len(voice) >= 130 or silence >= 8:
+        # Blocks are ~100 ms: wait 2.2 s of silence before sending, and let
+        # longer uninterrupted turns run up to 60 s before forcing a segment.
+        if len(voice) >= 600 or silence >= 22:
             if voiced >= 4 and enabled:
                 emit('state', value='Transcribiendo')
                 try:
                     samples = np.concatenate(voice).astype(np.float32)
-                    segments, _ = model.transcribe(samples, language='es', beam_size=5, vad_filter=True, condition_on_previous_text=False, initial_prompt=transcript_prompt())
-                    text = ' '.join(s.text.strip() for s in segments).strip()
+                    transcript = model.transcribe_without_streaming(samples.tolist(), sample_rate=16000)
+                    text = ' '.join(line.text.strip() for line in transcript.lines).strip()
                     if text and enabled: emit('transcript', text=text)
                 except Exception as exc: emit('error', message=f'Transcripción: {exc}')
             clear()

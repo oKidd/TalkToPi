@@ -27,15 +27,15 @@ export function normalizeStatus<T extends Record<string,any>>(received:T|null|un
   } as T;
 }
 
-export function normalizeMessages<T extends {id:string;chatId:string;who:'you'|'pi';name:string;text:string;time:number;images?:unknown[]}>(conversationId:string,received:unknown):T[] {
+export function normalizeMessages<T extends {id:string;chatId:string;who:'you'|'pi'|'call';name:string;text:string;time:number;images?:unknown[]}>(conversationId:string,received:unknown):T[] {
   return list(received).flatMap((item,index)=>{
     if(!item||typeof item!=='object')return [];
     const message=item as Record<string,unknown>;
-    const who=message.who==='pi'?'pi':'you';
+    const who=message.who==='pi'?'pi':message.who==='call'?'call':'you';
     return [{...message,
       id:typeof message.id==='string'?message.id:`${conversationId}-recovered-${index}`,
       chatId:conversationId,who,
-      name:typeof message.name==='string'?message.name:(who==='pi'?'Pi':'Tú'),
+      name:typeof message.name==='string'?message.name:(who==='pi'?'Pi':who==='call'?'Llamada':'Tú'),
       text:typeof message.text==='string'?message.text:'',
       time:typeof message.time==='number'&&Number.isFinite(message.time)?message.time:Date.now(),
       images:Array.isArray(message.images)?message.images.filter(image=>image&&typeof image==='object'&&typeof image.data==='string'&&typeof image.mimeType==='string'):undefined,

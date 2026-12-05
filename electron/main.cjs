@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, nativeImage, screen } = require('electron');
 const autoUpdater=typeof app?.getVersion==='function'?require('electron-updater').autoUpdater:null;
 const { spawn } = require('node:child_process');
 const zlib = require('node:zlib');
@@ -17,10 +17,10 @@ const { resolvePiInvocation } = require('./pi-runtime.cjs');
 const { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary } = require('./git-status.cjs');
 const { fetchDiscoveryItems, translateDiscoveryItems } = require('./discovery-feed.cjs');
 
-let win, worker, dictationWorker=null, dictationWorkerChatId='', workerReady = false, workerModelReady=false, workerReadyTimer=null, connected = false, dialing = false, dialingTargetId='', muted = false, allowClose = false, closePromptOpen = false, alwaysAllowSensitiveActions = false;
+let win, callDockWin=null, callDockReady=false, callDockVisible=false, callDockHideTimer=null, callDockProfile={selfName:'Tú',selfColor:'#7254c8',selfPhoto:'',agentPhotos:{}}, activeCallLog=null, worker, dictationWorker=null, dictationWorkerChatId='', workerReady = false, workerModelReady=false, workerReadyTimer=null, connected = false, dialing = false, dialingTargetId='', muted = false, allowClose = false, closePromptOpen = false, alwaysAllowSensitiveActions = false;
 let appUpdate={status:'idle',currentVersion:typeof app?.getVersion==='function'?app.getVersion():'',version:'',percent:0,error:''};
 let chats = [], groups = [], selectedId = '', activeGroupId = '', participantIds = [], focusedId = '', deafenedIds = [], inputDevice = null, inputDevices = [], notificationBadgeCount=0, toolUsage=[];
-let voiceEngine = 'edge', whisperModel = 'small', modelPreference = '', activity = 'Listo', errorText = '', level = 0, generation = 0, speechId = 0, speechTimer, speechChatId = '';
+let voiceEngine = 'edge', whisperModel = 'moonshine-small-es', modelPreference = '', activity = 'Listo', errorText = '', level = 0, generation = 0, speechId = 0, speechTimer, speechChatId = '';
 const clients = new Map(), starting = new Map(), groupPromptQueues = new Map(), privatePromptQueues = new Map(), pendingGroupMessages = new Map(), pendingApprovals = new Map(), projectServers = new Map(), projectTerminalLogs = new Map(), projectTerminalWindows = new Map(), projectTerminalErrorCounts = new Map(), projectTerminalDismissed = new Set(), agentActivityLogs = new Map(), agentTerminalWindows = new Map();
 function resourceUsage(){const metrics=app.getAppMetrics(),cpuPercent=Math.min(100,Math.round(metrics.reduce((sum,item)=>sum+(item.cpu?.percentCPUUsage||0),0))),memory=metrics.reduce((sum,item)=>sum+(item.memory?.workingSetSize||0),0)*1024,total=os.totalmem();return {cpuPercent,memoryMB:Math.round(memory/1024/1024),memoryPercent:total?Math.min(100,Math.round(memory/total*100)):0};}
 const speechQueue = [];
@@ -44,6 +44,10 @@ const profiles = [
 ];
 function whisperDirectory(){return app.isPackaged?path.join(process.resourcesPath,'app.asar.unpacked','whisper'):path.join(__dirname,'../whisper');}
 function whisperFile(name){return path.join(whisperDirectory(),name);}
+const moonshineLanguages=new Set(['ar','de','en','es','ja','ko','tl','uk','vi','zh']);
+const moonshineLanguageNames={pt:'portugués',ru:'ruso',fr:'francés'};
+function resolveMoonshineLanguage(value){const requested=String(value||'es').split(/[-_]/)[0].toLowerCase();return {requested,language:moonshineLanguages.has(requested)?requested:'es'};}
+function moonshineLanguageWarning(requested,language){return requested===language?'':`Moonshine Voice no admite ${moonshineLanguageNames[requested]||`el idioma «${requested}»`}; se usará español.`;}
 function detectProjectLaunchCommand(project){
   if(!project||!fs.existsSync(project))return '';
   try{
@@ -78,8 +82,8 @@ const groupById = id => groups.find(g => g.id === id);
 let persistTimer=null,persistDirty=false,persistQueue=Promise.resolve();
 function queuePersistSnapshot(){
   persistDirty=false;
-  const file=dataFile(),temporary=file+'.tmp',contents=JSON.stringify({version:2,selectedId,muted,inputDevice,voiceEngine,whisperModel,modelPreference,chats,groups,toolUsage});
-  persistQueue=persistQueue.then(async()=>{await fs.promises.mkdir(path.dirname(file),{recursive:true});await fs.promises.writeFile(temporary,contents,'utf8');await fs.promises.rename(temporary,file);}).catch(error=>console.error('No se pudieron guardar los chats:',error));
+  const file=dataFile(),temporary=`${file}.${randomUUID()}.tmp`,contents=JSON.stringify({version:2,selectedId,muted,inputDevice,voiceEngine,whisperModel,modelPreference,chats,groups,toolUsage});
+  persistQueue=persistQueue.then(async()=>{await fs.promises.mkdir(path.dirname(file),{recursive:true});await fs.promises.writeFile(temporary,contents,'utf8');await fs.promises.rename(temporary,file);}).catch(error=>{if(error?.code!=='ENOENT'||fs.existsSync(path.dirname(file)))console.error('No se pudieron guardar los chats:',error);});
   return persistQueue;
 }
 function persist(){
@@ -128,7 +132,7 @@ function loadData(){
     selectedId=(chatById(data.selectedId)||groupById(data.selectedId))?.id||chats[0]?.id||'';
     muted=!!data.muted;inputDevice=Number.isInteger(data.inputDevice)?data.inputDevice:null;
     voiceEngine=data.voiceEngine==='google'?'google':'edge';
-    whisperModel=['tiny','base','small','medium','large-v3'].includes(data.whisperModel)?data.whisperModel:'small';modelPreference=typeof data.modelPreference==='string'?data.modelPreference:'';
+    whisperModel='moonshine-small-es';modelPreference=typeof data.modelPreference==='string'?data.modelPreference:'';
   }catch(e){
     if(fs.existsSync(dataFile())){const backup=dataFile()+'.corrupt-'+Date.now();fs.copyFileSync(dataFile(),backup);console.error('Se conservó una copia de los chats dañados en',backup,e);}
     let project='';try{project=JSON.parse(fs.readFileSync(settingsFile(),'utf8')).project||'';}catch{}
@@ -151,16 +155,50 @@ if(autoUpdater){
   autoUpdater.on('update-downloaded',info=>{publishAppUpdate({status:'downloaded',version:info.version,percent:100,error:''});setTimeout(()=>{allowClose=true;autoUpdater.quitAndInstall(false,true);},1200);});
   autoUpdater.on('error',error=>publishAppUpdate({status:'error',error:String(error?.message||error)}));
 }
-function summaries(){return chats.map(c=>{const related=[...clients.values()].filter(item=>item.chat.id===c.id);const client=related.find(item=>item.busy)||clients.get(c.id);return {id:c.id,name:c.name,color:c.color||'#7254c8',role:c.role||'',project:c.project,launchCommand:c.launchCommand||'',sessionId:c.sessionId,voice:c.voice,accent:c.accent,pitch:c.pitch,createdAt:Number.isFinite(c.createdAt)?c.createdAt:null,compactionCount:Number.isInteger(c.compactionCount)?c.compactionCount:0,messageCount:c.messages.length,busy:related.some(item=>item.busy),connected:related.some(item=>item.child.exitCode===null&&!item.child.killed),activity:client?.activity||'',model:client?.model||c.modelPreference||'',thinkingLevel:client?.thinkingLevel||c.thinkingLevel||'off',contextPercent:client?.contextPercent??c.contextPercent??null,compacting:!!client?.compacting,lastMessage:c.messages.at(-1)?.text||'',lastMessageSender:c.messages.at(-1)?.who==='you'?'Tú':c.name};});}
+function summaries(){return chats.map(c=>{const related=[...clients.values()].filter(item=>item.chat.id===c.id);const client=related.find(item=>item.busy)||clients.get(c.id);return {id:c.id,name:c.name,color:c.color||'#7254c8',role:c.role||'',project:c.project,launchCommand:c.launchCommand||'',sessionId:c.sessionId,voice:c.voice,accent:c.accent,pitch:c.pitch,createdAt:Number.isFinite(c.createdAt)?c.createdAt:null,compactionCount:Number.isInteger(c.compactionCount)?c.compactionCount:0,messageCount:c.messages.length,busy:related.some(item=>item.busy),connected:related.some(item=>item.child.exitCode===null&&!item.child.killed),activity:client?.activity||'',model:client?.model||c.modelPreference||'',thinkingLevel:client?.thinkingLevel||c.thinkingLevel||'off',contextPercent:client?.contextPercent??c.contextPercent??null,compacting:!!client?.compacting,lastMessage:c.messages.at(-1)?.text||'',lastMessageSender:c.messages.at(-1)?.who==='you'?'Tú':c.messages.at(-1)?.who==='call'?c.messages.at(-1)?.name||'Llamada':c.name};});}
 function groupSummaries(){return groups.map(g=>{const busyMemberIds=[...new Set([...clients.values()].filter(client=>client.group?.id===g.id&&client.busy).map(client=>client.chat.id))];const last=g.messages.at(-1);const sender=last?.who==='you'?'Tú':chatById(last?.agentId)?.name||last?.name||'';return {id:g.id,name:g.name,icon:g.icon||'hash',color:g.color||'#7056c8',memberIds:g.memberIds,sessionIds:g.sessionIds,busyMemberIds,lastMessage:last?.text||'',lastMessageSender:sender,busy:busyMemberIds.length>0};});}
-function queuedPromptSummaries(){const items=[];for(const [key,queue] of privatePromptQueues){const client=clients.get(key);for(const item of queue)items.push({id:item.id,conversationId:client?.chat.id||key,agentName:client?.chat.name||'',text:item.text,imageCount:item.images?.length||0});}for(const [key,queue] of groupPromptQueues){const client=clients.get(key);for(const item of queue){const message=item.groupId&&groupById(item.groupId)?.messages.find(value=>value.id===item.messageId);const pending=pendingGroupMessages.get(item.messageId);items.push({id:item.messageId,conversationId:item.groupId,agentName:client?.chat.name||'',text:message?.text||pending?.text||'',imageCount:message?.images?.length||pending?.images?.length||item.images?.length||0});}}return items;}
+function queuedPromptSummaries(){const items=[];for(const [key,queue] of privatePromptQueues){const client=clients.get(key);for(const item of queue)items.push({id:item.id,conversationId:client?.chat.id||key,agentName:client?.chat.name||'',text:item.text,imageCount:item.images?.length||0,fileCount:item.files?.length||0});}for(const [key,queue] of groupPromptQueues){const client=clients.get(key);for(const item of queue){const message=item.groupId&&groupById(item.groupId)?.messages.find(value=>value.id===item.messageId);const pending=pendingGroupMessages.get(item.messageId);items.push({id:item.messageId,conversationId:item.groupId,agentName:client?.chat.name||'',text:message?.text||pending?.text||'',imageCount:message?.images?.length||pending?.images?.length||item.images?.length||0,fileCount:message?.files?.length||pending?.files?.length||item.files?.length||0});}}return items;}
 function discoveryWeeklyStats(){const since=Date.now()-7*86400000,agentCounts=new Map(),projectCounts=new Map();let characters=0,userMessages=0;for(const chat of chats){let count=0;for(const message of chat.messages||[]){if(!Number.isFinite(message.time)||message.time<since)continue;characters+=String(message.text||'').length;if(message.who==='you'){userMessages++;count++;}}if(count){agentCounts.set(chat.id,{id:chat.id,name:chat.name,count});if(chat.project)projectCounts.set(chat.project,(projectCounts.get(chat.project)||0)+count);}}for(const group of groups)for(const message of group.messages||[])if(Number.isFinite(message.time)&&message.time>=since)characters+=String(message.text||'').length;const tools=new Map();for(const item of toolUsage)if(item.time>=since)tools.set(item.name,(tools.get(item.name)||0)+1);return {since,approxTokens:Math.ceil(characters/4),userMessages,topAgents:[...agentCounts.values()].sort((a,b)=>b.count-a.count).slice(0,3),topProjects:[...projectCounts].map(([project,count])=>({project,name:path.basename(project.replace(/[\\/]$/,''))||project,count})).sort((a,b)=>b.count-a.count).slice(0,5),topTools:[...tools].map(([name,count])=>({name,count})).sort((a,b)=>b.count-a.count).slice(0,5)};}
 function status(){return {chats:summaries(),groups:groupSummaries(),runningProjectIds:[...projectServers.keys()],projectTerminalIds:[...projectTerminalLogs.keys()],projectTerminalErrorCounts:Object.fromEntries(projectTerminalErrorCounts),promptQueue:queuedPromptSummaries(),activePrompts:[...clients.values()].filter(client=>client.activePromptMessageId).map(client=>({id:client.activePromptMessageId,conversationId:client.group?.id||client.chat.id})),selectedId,dialingTargetId,activeGroupId,participantIds:[...participantIds],focusedId,deafenedIds:[...deafenedIds],speechChatId,connected,dialing,muted,workerReady,voiceEngine,whisperModel,modelPreference,inputDevice,inputDevices,level,activity,error:errorText};}
 let statusNotifyTimer=null;
 function notify(){
   if(statusNotifyTimer!==null)return;
-  statusNotifyTimer=setTimeout(()=>{statusNotifyTimer=null;send('status',status());},24);
+  statusNotifyTimer=setTimeout(()=>{statusNotifyTimer=null;send('status',status());syncCallDock();},24);
   statusNotifyTimer.unref?.();
+}
+function callDockState(){
+  const agents=participantIds.map(id=>{const chat=chatById(id);if(!chat)return null;const related=[...clients.values()].filter(client=>client.chat.id===id),client=related.find(item=>item.busy)||clients.get(id);return {id,name:chat.name,color:chat.color||'#7254c8',photo:callDockProfile.agentPhotos?.[id]||'',busy:related.some(item=>item.busy),activity:client?.activity||''};}).filter(Boolean);
+  const speaker=agents.find(agent=>agent.id===speechChatId)||null,working=agents.filter(agent=>agent.id!==speechChatId&&(agent.busy||!!agent.activity&&!['Listo','Error'].includes(agent.activity)));
+  const micPaused=muted||speechActive()||(!groupById(activeGroupId)&&agents.some(agent=>agent.busy));
+  return {connected,agents,speaker,working,muted,micPaused,level,self:{name:callDockProfile.selfName,color:callDockProfile.selfColor,photo:callDockProfile.selfPhoto}};
+}
+function positionCallDock(){
+  if(!callDockWin||callDockWin.isDestroyed()||!screen?.getPrimaryDisplay)return;let display=screen.getPrimaryDisplay();try{if(win&&!win.isDestroyed()&&screen.getDisplayMatching)display=screen.getDisplayMatching(win.getBounds());}catch{}const {workArea}=display,width=226,height=158;callDockWin.setBounds({x:workArea.x+workArea.width-width-12,y:workArea.y+12,width,height},false);
+}
+function ensureCallDock(){
+  if(callDockWin&&!callDockWin.isDestroyed())return callDockWin;
+  callDockReady=false;callDockVisible=false;callDockWin=new BrowserWindow({width:226,height:158,frame:false,transparent:true,backgroundColor:'#00000000',resizable:false,movable:false,focusable:false,skipTaskbar:true,show:false,hasShadow:false,alwaysOnTop:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+  callDockWin.setAlwaysOnTop(true,'screen-saver');callDockWin.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true});positionCallDock();
+  callDockWin.webContents.once('did-finish-load',()=>{callDockReady=true;syncCallDock();});
+  callDockWin.webContents.on('did-fail-load',(_event,code,description)=>console.error(`No se pudo cargar el dock de llamada (${code}): ${description}`));
+  callDockWin.on('closed',()=>{if(callDockHideTimer!==null)clearTimeout(callDockHideTimer);callDockHideTimer=null;callDockWin=null;callDockReady=false;callDockVisible=false;});
+  void callDockWin.loadFile(path.join(__dirname,'call-dock.html')).catch(error=>console.error('No se pudo abrir el dock de llamada:',error));
+  return callDockWin;
+}
+function hideCallDock(){
+  const dock=callDockWin;if(!dock||dock.isDestroyed())return;
+  if(callDockHideTimer!==null)clearTimeout(callDockHideTimer);callDockHideTimer=null;
+  if(!callDockVisible&&!dock.isVisible())return;callDockVisible=false;
+  if(callDockReady)dock.webContents.send('talk:call-dock:visibility',false);
+  callDockHideTimer=setTimeout(()=>{callDockHideTimer=null;if(callDockWin===dock&&!dock.isDestroyed()&&!callDockVisible)dock.hide();},220);callDockHideTimer.unref?.();
+}
+function syncCallDock(){
+  if(!screen?.getPrimaryDisplay)return;
+  if(!connected||!win||win.isDestroyed()||!win.isMinimized()){hideCallDock();return;}
+  const dock=ensureCallDock();if(dock.isDestroyed())return;positionCallDock();if(!callDockReady)return;
+  if(callDockHideTimer!==null)clearTimeout(callDockHideTimer);callDockHideTimer=null;
+  dock.webContents.send('talk:call-dock:update',callDockState());
+  if(!callDockVisible){callDockVisible=true;if(!dock.isVisible()){if(typeof dock.showInactive==='function')dock.showInactive();else dock.show();}dock.webContents.send('talk:call-dock:visibility',true);}
 }
 function setNotificationBadge(count){
   notificationBadgeCount=Math.max(0,Math.floor(Number(count)||0));
@@ -255,13 +293,20 @@ function stopProjectServer(chatId){
   else child.kill();
   send('diagnostic',`Proyecto · ${chatById(chatId)?.name||'Agente'}: deteniendo servidor`);notify();return status();
 }
-function appendMessage(chat,who,text,source,images,replyTo,id){
-  const message={id:id||randomUUID(),chatId:chat.id,who,name:who==='pi'?chat.name:'Tú',text,time:Date.now(),...(source?{source}:{}),...(images?.length?{images}:{})};
+function appendMessage(chat,who,text,source,images,replyTo,id,files){
+  const message={id:id||randomUUID(),chatId:chat.id,who,name:who==='pi'?chat.name:'Tú',text,time:Date.now(),...(source?{source}:{}),...(images?.length?{images}:{}),...(files?.length?{files}:{})};
   chat.messages.push(message);persist();send('message',message);notify();return message;
 }
-function appendGroupMessage(group,who,text,agent,source,images,id){
-  const message={id:id||randomUUID(),chatId:group.id,who,name:agent?.name||'Tú',agentId:agent?.id||null,text,time:Date.now(),...(source?{source}:{}),...(images?.length?{images}:{})};
+function appendGroupMessage(group,who,text,agent,source,images,id,files){
+  const message={id:id||randomUUID(),chatId:group.id,who,name:agent?.name||'Tú',agentId:agent?.id||null,text,time:Date.now(),...(source?{source}:{}),...(images?.length?{images}:{}),...(files?.length?{files}:{})};
   group.messages.push(message);persist();send('message',message);notify();return message;
+}
+function beginCallHistory(group,chat,initiator){
+  const conversation=group||chat;if(!conversation)return;const startedAt=Date.now(),message={id:randomUUID(),chatId:conversation.id,who:'call',name:initiator||'Tú',text:'Llamada en curso',time:startedAt,call:{initiator:initiator||'Tú',startedAt,endedAt:null,durationMs:null}};
+  conversation.messages.push(message);activeCallLog={conversation,message};persist();send('message',message);notify();
+}
+function finishCallHistory(){
+  if(!activeCallLog)return;const {conversation,message}=activeCallLog,endedAt=Date.now();message.time=endedAt;message.call={...message.call,endedAt,durationMs:Math.max(0,endedAt-message.call.startedAt)};message.text='Llamada finalizada';activeCallLog=null;persist();send('message',message);notify();
 }
 function createGroup(memberIds=participantIds,name=''){
   const ids=[...new Set(Array.isArray(memberIds)?memberIds:[])],members=ids.map(chatById);
@@ -440,7 +485,7 @@ async function ensurePi(chat,group){
   starting.set(key,task);try{return await task;}finally{starting.delete(key);}
 }
 function workerCommand(cmd){if(worker?.stdin?.writable)worker.stdin.write(JSON.stringify(typeof cmd==='string'?{type:cmd}:cmd)+'\n');}
-function pauseMic(){workerCommand('pause');}
+function pauseMic(){level=0;send('level',0);syncCallDock();workerCommand('pause');}
 async function interrupt(chatId,agentId){
   const group=groupById(chatId);
   const targets=[...clients.values()].filter(client=>client.busy&&(agentId?client.chat.id===agentId&&(!group||client.group?.id===group.id):group?client.group?.id===group.id:client.chat.id===chatId));
@@ -537,6 +582,16 @@ function nextSpeech(){
   }).catch(error=>{if(speechIdInProgress!==id)return;fail(`Voz de ${chat.name}: ${error.message||error}`);finishSpeech(id);});
 }
 function finishSpeech(id){if(id!==speechIdInProgress)return;clearTimeout(speechTimer);speechIdInProgress=null;speechChatId='';if(connected){setActivity('En llamada');nextSpeech();}}
+function validateFiles(files){
+  if(!Array.isArray(files)||files.length>10)throw Error('Adjunta como máximo 10 archivos');
+  return files.map(file=>{
+    const filePath=String(file?.path||'');if(!path.isAbsolute(filePath))throw Error('La ruta del archivo adjunto no es válida');
+    const stat=fs.statSync(filePath);if(!stat.isFile()||stat.size>50*1024*1024)throw Error('El archivo adjunto no existe o supera los 50 MB');
+    const preview=typeof file.preview==='string'&&file.preview.startsWith('data:image/jpeg;base64,')&&file.preview.length<350000?file.preview:'';
+    return {name:path.basename(String(file.name||filePath)).slice(0,255),path:filePath,mimeType:String(file.mimeType||'application/octet-stream').slice(0,120),size:stat.size,video:!!file.video,...(preview?{preview}:{})};
+  });
+}
+function filePromptText(text,files){return files?.length?`${text?`${text}\n\n`:''}Archivos adjuntos en este dispositivo. Usa la herramienta read para abrir los archivos de texto/documentos antes de responder.\n${files.map(file=>`- ${file.name}: ${JSON.stringify(file.path)}`).join('\n')}`:text;}
 function validateImages(images){
   if(!Array.isArray(images)||images.length>4)throw Error('Adjunta como máximo 4 imágenes');
   return images.map(image=>{
@@ -547,25 +602,25 @@ function validateImages(images){
 function runPrivatePromptQueue(client){
   const queue=privatePromptQueues.get(client.key);if(client.busy||!queue?.length)return;
   const item=queue.shift();if(!queue.length)privatePromptQueues.delete(client.key);
-  if(!item.existing)appendMessage(client.chat,'you',item.text,item.source,item.images,undefined,item.id);
+  if(!item.existing)appendMessage(client.chat,'you',item.text,item.source,item.images,undefined,item.id,item.files);
   client.busy=true;client.activePromptMessageId=item.id;client.lastText='';client.turnError='';client.activity='Pensando';errorText='';notify();
-  command(client,'prompt',{message:item.text,...(item.images.length?{images:item.images}:{})}).then(result=>{
+  command(client,'prompt',{message:filePromptText(item.text,item.files),...(item.images.length?{images:item.images}:{})}).then(result=>{
     if(result?.disposition==='handled'){client.busy=false;client.activePromptMessageId='';client.activity='Listo';notify();resumeMic();runPrivatePromptQueue(client);}
   }).catch(error=>{client.busy=false;client.activePromptMessageId='';client.activity='Error';fail(`${client.chat.name}: ${error.message}`);notify();resumeMic();runPrivatePromptQueue(client);});
 }
-async function prompt(chatId,text,source='text',rawImages=[]){
+async function prompt(chatId,text,source='text',rawImages=[],rawFiles=[]){
   const chat=chatById(chatId);if(!chat)throw Error('Chat no encontrado');
-  text=String(text||'').trim();const images=validateImages(rawImages);if(!text&&!images.length)throw Error('Mensaje vacío');
-  if(!text)text='¿Qué aparece en esta imagen?';
+  text=String(text||'').trim();const images=validateImages(rawImages),files=validateFiles(rawFiles);if(!text&&!images.length&&!files.length)throw Error('Mensaje vacío');
+  if(!text)text=images.length?'¿Qué aparece en esta imagen?':'¿Puedes revisar los archivos adjuntos?';
   const client=await ensurePi(chat);if(connected&&participantIds.includes(chat.id))pauseMic();
-  const queue=privatePromptQueues.get(client.key)||[];const id=randomUUID();queue.push({id,text,source,images});privatePromptQueues.set(client.key,queue);runPrivatePromptQueue(client);notify();
+  const queue=privatePromptQueues.get(client.key)||[];const id=randomUUID();queue.push({id,text,source,images,files});privatePromptQueues.set(client.key,queue);runPrivatePromptQueue(client);notify();
 }
 async function retryPrompt(chatId,messageId){
   const chat=chatById(chatId);if(!chat)throw Error('Chat no encontrado');
   const message=chat.messages.find(item=>item.id===messageId&&item.who==='you');if(!message)throw Error('Mensaje no encontrado');
   const client=await ensurePi(chat);
   if(client.activePromptMessageId===messageId||(privatePromptQueues.get(client.key)||[]).some(item=>item.id===messageId))return status();
-  const queue=privatePromptQueues.get(client.key)||[];queue.push({id:message.id,text:message.text,source:message.source,images:message.images||[],existing:true});privatePromptQueues.set(client.key,queue);runPrivatePromptQueue(client);notify();return status();
+  const queue=privatePromptQueues.get(client.key)||[];queue.push({id:message.id,text:message.text,source:message.source,images:message.images||[],files:message.files||[],existing:true});privatePromptQueues.set(client.key,queue);runPrivatePromptQueue(client);notify();return status();
 }
 const mentionFor = chat => chat.name.replace(/\s+/g,'-');
 function mentionedAgents(group,text){
@@ -580,11 +635,11 @@ function runGroupPromptQueue(client){
   const item=queue.shift();if(!queue.length)groupPromptQueues.delete(client.key);
   const group=groupById(item.groupId);if(!group)return;
   let messageIndex=group.messages.findIndex(message=>message.id===item.messageId);
-  if(messageIndex<0){const pending=pendingGroupMessages.get(item.messageId);if(!pending)return;appendGroupMessage(group,'you',pending.text,null,pending.source,pending.images,item.messageId);pendingGroupMessages.delete(item.messageId);messageIndex=group.messages.findIndex(message=>message.id===item.messageId);}
+  if(messageIndex<0){const pending=pendingGroupMessages.get(item.messageId);if(!pending)return;appendGroupMessage(group,'you',pending.text,null,pending.source,pending.images,item.messageId,pending.files);pendingGroupMessages.delete(item.messageId);messageIndex=group.messages.findIndex(message=>message.id===item.messageId);}
   const cursor=group.cursors[client.chat.id]||0;
   const transcript=group.messages.map((message,index)=>({message,index})).slice(cursor).filter(({message,index})=>message.who!=='you'||index<=messageIndex).map(({message})=>`${message.name}: ${message.text}`).join('\n');
   group.cursors[client.chat.id]=messageIndex+1;persist();
-  const prompt=`[TalkToPi grupo: ${group.name}]\nTodos los participantes pueden leer estos mensajes. La mención @everyone dirige el mensaje a todos los agentes. Responde como ${client.chat.name} al último mensaje dirigido a ti, teniendo en cuenta todo lo dicho.\n${transcript}`;
+  const attachmentFiles=item.files||pendingGroupMessages.get(item.messageId)?.files||[];const prompt=`[TalkToPi grupo: ${group.name}]\nTodos los participantes pueden leer estos mensajes. La mención @everyone dirige el mensaje a todos los agentes. Responde como ${client.chat.name} al último mensaje dirigido a ti, teniendo en cuenta todo lo dicho.\n${transcript}${attachmentFiles.length?`\n\n${filePromptText('',attachmentFiles)}`:''}`;
   client.busy=true;client.activePromptMessageId=item.messageId;client.lastText='';client.turnError='';client.activity='Pensando';notify();
   command(client,'prompt',{message:prompt,...(item.images.length?{images:item.images}:{})}).then(result=>{
     if(result?.disposition==='handled'){client.busy=false;client.activePromptMessageId='';client.activity='Listo';notify();resumeMic();runGroupPromptQueue(client);}
@@ -592,9 +647,9 @@ function runGroupPromptQueue(client){
     client.busy=false;client.activePromptMessageId='';client.activity='Error';fail(`${client.chat.name}: ${error.message}`);notify();resumeMic();runGroupPromptQueue(client);
   });
 }
-async function groupPrompt(groupId,text,source='text',rawImages=[],targetedIds=null){
+async function groupPrompt(groupId,text,source='text',rawImages=[],targetedIds=null,rawFiles=[]){
   const group=groupById(groupId);if(!group)throw Error('Grupo no encontrado');
-  text=String(text||'').trim();const images=validateImages(rawImages);if(!text&&!images.length)throw Error('Mensaje vacío');if(!text)text='¿Qué aparece en esta imagen?';
+  text=String(text||'').trim();const images=validateImages(rawImages),files=validateFiles(rawFiles);if(!text&&!images.length&&!files.length)throw Error('Mensaje vacío');if(!text)text=images.length?'¿Qué aparece en esta imagen?':'¿Puedes revisar los archivos adjuntos?';
   const everyoneMentioned=/(?:^|\s)@everyone(?![\p{L}\p{N}_-])/iu.test(text);
   const mentioned=everyoneMentioned?group.memberIds:mentionedAgents(group,text);
   if(!everyoneMentioned&&!mentioned.length&&/@[\p{L}]/u.test(text))throw Error('La @mención no pertenece a este grupo');
@@ -603,9 +658,9 @@ async function groupPrompt(groupId,text,source='text',rawImages=[],targetedIds=n
   const agents=targets.map(chatById);
   const sessions=await Promise.all(agents.map(agent=>ensurePi(agent,group)));
   if(connected&&activeGroupId===group.id)pauseMic();
-  const messageId=randomUUID();pendingGroupMessages.set(messageId,{text,source,images});errorText='';
+  const messageId=randomUUID();pendingGroupMessages.set(messageId,{text,source,images,files});errorText='';
   sessions.forEach(client=>{
-    const queue=groupPromptQueues.get(client.key)||[];queue.push({groupId:group.id,messageId,images});groupPromptQueues.set(client.key,queue);
+    const queue=groupPromptQueues.get(client.key)||[];queue.push({groupId:group.id,messageId,images,files});groupPromptQueues.set(client.key,queue);
   });
   sessions.forEach(runGroupPromptQueue);notify();
 }
@@ -624,22 +679,22 @@ function voiceTarget(text){
 function startLiveDictation(chatId,language='es'){
   if(connected||dialing)throw Error('El dictado directo está disponible fuera de las llamadas.');
   const workerChatId=String(chatId||'');if(dictationWorker){if(dictationWorkerChatId===workerChatId)return true;dictationWorker.kill();dictationWorker=null;}
-  const targetGroup=groupById(workerChatId),agentNames=(targetGroup?targetGroup.memberIds:[workerChatId]).map(id=>chatById(id)?.name).filter(Boolean),dictationLanguage=['es','en','pt','zh','ja','ru','fr'].includes(language)?language:'es';
-  const child=spawn(python(),['-u',whisperFile('dictation_worker.py')],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_WHISPER_MODEL:whisperModel,TALKTOPI_DICTATION_MODEL:'tiny',TALKTOPI_DICTATION_LANGUAGE:dictationLanguage,TALKTOPI_AGENT_NAMES:JSON.stringify(agentNames),...(inputDevice===null?{}:{TALKTOPI_INPUT_DEVICE:String(inputDevice)})},stdio:['pipe','pipe','pipe']});dictationWorker=child;dictationWorkerChatId=workerChatId;
-  child.on('error',error=>send('dictation',{type:'error',chatId:workerChatId,message:`No se pudo iniciar Whisper: ${error.message}`}));
+  const targetGroup=groupById(workerChatId),agentNames=(targetGroup?targetGroup.memberIds:[workerChatId]).map(id=>chatById(id)?.name).filter(Boolean),resolvedLanguage=resolveMoonshineLanguage(language),dictationLanguage=resolvedLanguage.language,warning=moonshineLanguageWarning(resolvedLanguage.requested,dictationLanguage);if(warning){errorText=warning;send('diagnostic',warning);notify();}
+  const child=spawn(python(),['-u',whisperFile('dictation_worker.py')],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_DICTATION_LANGUAGE:dictationLanguage,TALKTOPI_AGENT_NAMES:JSON.stringify(agentNames),...(inputDevice===null?{}:{TALKTOPI_INPUT_DEVICE:String(inputDevice)})},stdio:['pipe','pipe','pipe']});dictationWorker=child;dictationWorkerChatId=workerChatId;
+  child.on('error',error=>send('dictation',{type:'error',chatId:workerChatId,message:`No se pudo iniciar Moonshine Voice: ${error.message}`}));
   child.on('exit',code=>{if(dictationWorker===child){dictationWorker=null;dictationWorkerChatId='';send('dictation',{type:'stopped',chatId:workerChatId,code});}});
-  child.stderr.on('data',buffer=>{const text=String(buffer).trim();if(text)send('diagnostic',`Dictado Whisper: ${text.slice(0,500)}`);});
+  child.stderr.on('data',buffer=>{const text=String(buffer).trim();if(text)send('diagnostic',`Dictado Moonshine: ${text.slice(0,500)}`);});
   parseLines(child.stdout,event=>send('dictation',{...event,chatId:workerChatId}));return true;
 }
 function stopLiveDictation(chatId){if(!dictationWorker)return false;if(chatId&&String(chatId)!==dictationWorkerChatId)throw Error('El dictado pertenece a otra conversación.');if(dictationWorker.stdin.writable)dictationWorker.stdin.write(JSON.stringify({type:'stop'})+'\n');return true;}
-function startWorker(){return new Promise(resolve=>{
+function startWorker(language='es'){return new Promise(resolve=>{
   workerReady=false;workerModelReady=false;
   const agentNames=participantIds.map(id=>chatById(id)?.name).filter(Boolean);
-  const child=spawn(python(),['-u',whisperFile('worker.py')],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_WHISPER_MODEL:whisperModel,TALKTOPI_AGENT_NAMES:JSON.stringify(agentNames),...(inputDevice===null?{}:{TALKTOPI_INPUT_DEVICE:String(inputDevice)})},stdio:['pipe','pipe','pipe']});worker=child;
-  let modelReady=false;const timer=setTimeout(()=>{if(!modelReady){child.kill();fail('Whisper no terminó de cargar en 3 minutos');}},180000);
+  const child=spawn(python(),['-u',whisperFile('worker.py')],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_TRANSCRIPTION_LANGUAGE:language,TALKTOPI_AGENT_NAMES:JSON.stringify(agentNames),...(inputDevice===null?{}:{TALKTOPI_INPUT_DEVICE:String(inputDevice)})},stdio:['pipe','pipe','pipe']});worker=child;
+  let modelReady=false;const timer=setTimeout(()=>{if(!modelReady){child.kill();fail('Moonshine Voice no terminó de cargar en 10 minutos');}},600000);
   child.on('error',e=>{clearTimeout(timer);fail(`Python: ${e.message}`);});
-  child.on('exit',code=>{clearTimeout(timer);if(worker===child){worker=null;workerReady=false;workerModelReady=false;clearTimeout(workerReadyTimer);workerReadyTimer=null;if(connected)fail(`Whisper se cerró (${code})`);notify();}});
-  child.stderr.on('data',b=>{const s=String(b).trim();if(s)send('diagnostic',`Whisper: ${s.slice(0,300)}`);});
+  child.on('exit',code=>{clearTimeout(timer);if(worker===child){worker=null;workerReady=false;workerModelReady=false;clearTimeout(workerReadyTimer);workerReadyTimer=null;if(connected)fail(`Moonshine Voice se cerró (${code})`);notify();}});
+  child.stderr.on('data',b=>{const s=String(b).trim();if(s)send('diagnostic',`Moonshine Voice: ${s.slice(0,300)}`);});
   parseLines(child.stdout,r=>{
     if(r.type==='error'){clearTimeout(timer);fail(r.message);return;}
     if(r.type==='model_ready'&&!modelReady){modelReady=true;workerModelReady=true;clearTimeout(timer);if(connected&&!workerReady){setActivity('En llamada · conectando micrófono');const token=generation;workerReadyTimer=setTimeout(()=>{if(connected&&generation===token&&!workerReady){activity='Micrófono no disponible';fail('El micrófono no respondió. Revisa la entrada seleccionada en Ajustes de audio.');}},15000);}}
@@ -649,7 +704,7 @@ function startWorker(){return new Promise(resolve=>{
       if(connected)setActivity('En llamada');
       notify();
     }
-    if(r.type==='level'){level=r.rms;send('level',level);}
+    if(r.type==='level'){level=r.rms;send('level',level);syncCallDock();}
     if(r.type==='transcript'&&connected&&!muted&&!speechActive()){
       const target=voiceTarget(r.text);
       if(target.chatIds.length){
@@ -662,7 +717,7 @@ function startWorker(){return new Promise(resolve=>{
   resolve();
 });}
 function endCall(){
-  generation++;dialing=false;dialingTargetId='';connected=false;workerModelReady=false;clearTimeout(workerReadyTimer);workerReadyTimer=null;activeGroupId='';participantIds=[];focusedId='';deafenedIds=[];stopSpeech();workerCommand('stop');
+  if(connected)finishCallHistory();generation++;dialing=false;dialingTargetId='';connected=false;level=0;send('level',0);workerModelReady=false;clearTimeout(workerReadyTimer);workerReadyTimer=null;activeGroupId='';participantIds=[];focusedId='';deafenedIds=[];stopSpeech();workerCommand('stop');
   if(worker){const old=worker;worker=null;workerReady=false;setTimeout(()=>{if(old.exitCode===null)old.kill();},1500).unref();}
   activity='Listo';notify();
 }
@@ -675,9 +730,10 @@ function removeParticipant(id){
   if(focusedId===id)focusedId=participantIds[0]||'';
   if(!participantIds.length)endCall();else notify();
 }
-async function join(){
+async function join(language='es',initiator='Tú'){
   if(connected||dialing)return status();
-  const token=++generation,startedAt=Date.now(),targetId=selectedId;dialing=true;dialingTargetId=targetId;errorText='';setActivity('Llamando…');
+  const resolvedLanguage=resolveMoonshineLanguage(language),warning=moonshineLanguageWarning(resolvedLanguage.requested,resolvedLanguage.language);
+  const token=++generation,startedAt=Date.now(),targetId=selectedId;dialing=true;dialingTargetId=targetId;errorText=warning;if(warning)send('diagnostic',warning);setActivity('Llamando…');
   try{
     const group=groupById(targetId);
     const members=group?group.memberIds.map(chatById):[chatById(targetId)];
@@ -688,11 +744,11 @@ async function join(){
     setActivity('Conectando con los agentes…');
     await Promise.all(members.map(c=>ensurePi(c,group)));if(token!==generation)return status();
     setActivity('Preparando reconocimiento de voz…');
-    await startWorker();if(token!==generation)return status();
+    await startWorker(resolvedLanguage.language);if(token!==generation)return status();
     const minRingMs=850,ringRemaining=minRingMs-(Date.now()-startedAt);if(ringRemaining>0)await new Promise(resolve=>setTimeout(resolve,ringRemaining));
     await voicePreparation;
     if(token!==generation)return status();
-    const first=members[0],firstGreeting=greetings[0];participantIds=[first.id];focusedId=first.id;activeGroupId=group?.id||'';connected=true;dialing=false;dialingTargetId='';
+    const first=members[0],firstGreeting=greetings[0];participantIds=[first.id];focusedId=first.id;activeGroupId=group?.id||'';connected=true;dialing=false;dialingTargetId='';beginCallHistory(group,group?null:first,String(initiator||'Tú').slice(0,40));
     if(muted)pauseMic();setActivity(workerReady?'En llamada':workerModelReady?'En llamada · conectando micrófono':'En llamada · cargando reconocimiento');
     if(workerModelReady&&!workerReady)workerReadyTimer=setTimeout(()=>{if(connected&&generation===token&&!workerReady){activity='Micrófono no disponible';fail('El micrófono no respondió. Revisa la entrada seleccionada en Ajustes de audio.');}},15000);
     if(group)appendGroupMessage(group,'pi',firstGreeting.text,first,'greeting');
@@ -863,7 +919,7 @@ function runExternal(command,args,timeout=30000){
 async function whisperRuntimeStatus(){
   const command=python();
   try{
-    const {stdout}=await runExternal(command,['-c',"import sys,numpy,sounddevice,faster_whisper,gtts,edge_tts; print(sys.version.split()[0])"]);
+    const {stdout}=await runExternal(command,['-c',"import sys,numpy,sounddevice,soundfile,moonshine_voice,gtts,edge_tts; print(sys.version.split()[0])"]);
     return {ready:true,python:command,version:stdout.trim(),message:'Python y las dependencias de voz están listas.'};
   }catch(error){
     const missingPython=String(error.message||error).includes('ENOENT')||String(error.message||error).includes('not recognized');
@@ -883,7 +939,7 @@ async function setupWhisperRuntime(){
       await runExternal(bootstrap,['-m','venv',runtimeDir],120000);
       await runExternal(runtimePython,['-m','pip','install','--disable-pip-version-check','-r',whisperFile('requirements.txt')],600000);
       const ready=await whisperRuntimeStatus();if(!ready.ready)throw Error(ready.message);return ready;
-    }catch(error){throw Error(`No se pudo preparar Whisper. Comprueba que Python 3.10+ esté instalado y que haya conexión a internet. ${String(error.message||error).slice(0,500)}`);}
+    }catch(error){throw Error(`No se pudo preparar Moonshine Voice. Comprueba que Python 3.10+ esté instalado y que haya conexión a internet. ${String(error.message||error).slice(0,500)}`);}
   })().finally(()=>{whisperSetupTask=null;});
   return whisperSetupTask;
 }
@@ -951,6 +1007,8 @@ function createWindow(){
   allowClose=false;closePromptOpen=false;
   applyRoundedWindowShape();win.on?.('resize',()=>scheduleRoundedWindowShape(win));win.on?.('maximize',()=>scheduleRoundedWindowShape(win));win.on?.('unmaximize',()=>scheduleRoundedWindowShape(win));setNotificationBadge(notificationBadgeCount);
   win.on?.('close',event=>{if(allowClose)return;event.preventDefault();void requestWindowClose();});
+  win.on?.('minimize',()=>syncCallDock());win.on?.('restore',()=>syncCallDock());
+  win.on?.('closed',()=>{if(callDockWin&&!callDockWin.isDestroyed())callDockWin.close();win=null;});
   win.webContents.on?.('before-input-event',(event,input)=>{
     if(input.type!=='keyDown'||!(input.control||input.meta)||input.alt)return;
     const zoom=win.webContents.getZoomLevel();
@@ -983,6 +1041,7 @@ app.whenReady().then(()=>{
       case 'window:cancel-close':closePromptOpen=false;return;
       case 'window:confirm-close':allowClose=true;closePromptOpen=false;win?.close();return;
       case 'status':await flushPersist();return status();
+      case 'callDockProfile':{if(event.sender!==win?.webContents)throw Error('Origen de actualización no válido');const photos=data?.agentPhotos&&typeof data.agentPhotos==='object'?Object.fromEntries(Object.entries(data.agentPhotos).filter(([id,value])=>participantIds.includes(id)&&typeof value==='string').map(([id,value])=>[id,value.slice(0,12_000_000)])):{};callDockProfile={selfName:String(data?.selfName||'Tú').slice(0,40),selfColor:/^#[0-9a-f]{6}$/i.test(String(data?.selfColor||''))?data.selfColor:'#7254c8',selfPhoto:typeof data?.selfPhoto==='string'?data.selfPhoto.slice(0,12_000_000):'',agentPhotos:photos};syncCallDock();return true;}
       case 'discoveryFeed':return fetchDiscoveryItems(data||{});
       case 'discoveryTranslate':return translateDiscoveryItems(Array.isArray(data?.items)?data.items:[],data?.language);
       case 'discoveryWeeklyStats':return discoveryWeeklyStats();
@@ -1064,11 +1123,11 @@ app.whenReady().then(()=>{
         if(!canChange(chat))throw Error('El agente empezó a trabajar o inició un servidor; vuelve a intentarlo');
         return {id:chat.id,name:chat.name,project};
       }
-      case 'prompt':return groupById(data?.chatId)?groupPrompt(data.chatId,data?.text,'text',data?.images):prompt(data?.chatId,data?.text,'text',data?.images);
+      case 'prompt':return groupById(data?.chatId)?groupPrompt(data.chatId,data?.text,'text',data?.images,null,data?.files):prompt(data?.chatId,data?.text,'text',data?.images,data?.files);
       case 'retryPrompt':return retryPrompt(data?.chatId,data?.messageId);
       case 'cancelQueuedPrompt':{const id=String(data?.id||'');if(!id)throw Error('Prompt no válido');for(const [key,queue] of privatePromptQueues){const next=queue.filter(item=>item.id!==id);if(next.length)privatePromptQueues.set(key,next);else privatePromptQueues.delete(key);}for(const [key,queue] of groupPromptQueues){const next=queue.filter(item=>item.messageId!==id);if(next.length)groupPromptQueues.set(key,next);else groupPromptQueues.delete(key);}if(![...groupPromptQueues.values()].some(queue=>queue.some(item=>item.messageId===id)))pendingGroupMessages.delete(id);notify();return status();}
       case 'interrupt':return interrupt(data?.chatId,data?.agentId);
-      case 'join':if(dictationWorker)throw Error('Detén el dictado antes de iniciar una llamada.');return join();
+      case 'join':if(dictationWorker)throw Error('Detén el dictado antes de iniciar una llamada.');return join(data?.language,data?.initiator);
       case 'leave':endCall();return status();
       case 'invite':return invite(data?.id);
       case 'removeParticipant':removeParticipant(data?.id);return status();
@@ -1082,7 +1141,7 @@ app.whenReady().then(()=>{
         inputDevice=id;persist();workerCommand({type:'device',id});notify();return status();
       }
       case 'voiceEngine':if(data?.engine!=='edge'&&data?.engine!=='google')throw Error('Motor de voz no válido');voiceEngine=data.engine;persist();notify();return status();
-      case 'whisperModel':{const model=data?.model;if(!['tiny','base','small','medium','large-v3'].includes(model))throw Error('Modelo Whisper no válido');whisperModel=model;persist();notify();return status();}
+      case 'whisperModel':return status();
       case 'availableModels':return listAvailableModels();
       case 'chatModelSettings':return chatModelSettings(data?.chatId);
       case 'setChatModel':return setChatModel(data?.chatId,data?.model);
