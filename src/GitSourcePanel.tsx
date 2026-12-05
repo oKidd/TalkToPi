@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertCircle, Check, ChevronDown, CircleDot, FileDiff, GitBranch, GitCommit, Minus, MoreHorizontal, Plus, RefreshCw, Sparkles, Upload, X } from 'lucide-react';
-import './git-panel.css';
 import { useLanguage } from './i18n';
 
 type GitCommitInfo = { hash: string; subject: string; author: string; date: string };

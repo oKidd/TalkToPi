@@ -15,11 +15,15 @@ import './project-terminal.css';
 import './scrollbars.css';
 import './animations.css';
 import './details-sidebar.css';
+import './git-panel.css';
 import './agent-stats.css';
 import './resource-panel.css';
 import './safety.css';
 import './runtime-setup.css';
 import './files-workspace.css';
+import './project-section-collapse.css';
+import './native-tooltip.css';
+import './discovery-dashboard.css';
 
 class AppErrorBoundary extends React.Component<{children:React.ReactNode},{error:Error|null;recoveryError:string}> {
   state:{error:Error|null;recoveryError:string}={error:null,recoveryError:''};
@@ -32,8 +36,10 @@ class AppErrorBoundary extends React.Component<{children:React.ReactNode},{error
   render(){return this.state.error?<div style={{minHeight:'100vh',background:'#18171d',color:'#eee',padding:32,fontFamily:'system-ui'}} role="alert"><h2>Falló la interfaz</h2><p>Los chats siguen guardados. Salir de la llamada permite volver al chat sin recargar la misma pantalla rota.</p><pre style={{whiteSpace:'pre-wrap',color:'#ffbcc5'}}>{this.state.error.message}</pre><details><summary>Detalle técnico para diagnosticar el fallo</summary><pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{this.state.error.stack}</pre></details>{this.state.recoveryError&&<p>{this.state.recoveryError}</p>}<button onClick={()=>void this.recover()} style={{padding:'10px 16px',cursor:'pointer'}}>Salir de la llamada y volver al chat</button></div>:this.props.children;}
 }
 
+const query=new URLSearchParams(window.location.search),projectTerminalId=query.get('project-terminal'),agentTerminalId=query.get('agent-terminal');
 const bootSplash=document.getElementById('boot-splash');
-if(bootSplash){
+if(bootSplash&&(projectTerminalId||agentTerminalId))bootSplash.remove();
+if(bootSplash&&!projectTerminalId&&!agentTerminalId){
   const startedAt=performance.now(),minimumVisible=1800;
   let ready=false,scheduled=false;
   const dismiss=()=>{
@@ -47,5 +53,4 @@ if(bootSplash){
   window.addEventListener('talktopi-ready',()=>{ready=true;dismiss();},{once:true});
   window.setTimeout(()=>{ready=true;dismiss();},12000);
 }
-const query=new URLSearchParams(window.location.search),projectTerminalId=query.get('project-terminal'),agentTerminalId=query.get('agent-terminal');
 createRoot(document.getElementById('root')!).render(<React.StrictMode><AppErrorBoundary>{projectTerminalId?<ProjectTerminal chatId={projectTerminalId}/>:agentTerminalId?<AgentTerminal chatId={agentTerminalId}/>:<App/>}</AppErrorBoundary></React.StrictMode>);

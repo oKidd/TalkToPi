@@ -156,6 +156,7 @@ test('perfiles guardados: voces distintas primero y tono único al reutilizarlas
     const chats=(await app.invoke('status')).chats;
     assert.equal(chats.length,20);
     assert.equal(new Set(chats.map(c=>c.name)).size,20);
+    assert.ok(chats.every(c=>c.name.length<=8));
     assert.equal(new Set(chats.map(c=>`${c.voice}:${c.pitch}`)).size,20);
     assert.equal(new Set(chats.map(c=>`${c.accent}:${c.pitch}`)).size,20);
     assert.ok(chats.every(c=>c.pitch>=.96&&c.pitch<=1.04));
@@ -191,7 +192,7 @@ test('asignar proyecto a todos detecta comando y permite iniciar y detener el se
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
-test('una @mención con sufijo no despierta al agente de nombre parecido',async()=>{
+test('una @mención con nombre único solo despierta al agente mencionado',async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-mentions-'));
   try{
     const app=harness(dir);await app.ready();
@@ -199,15 +200,14 @@ test('una @mención con sufijo no despierta al agente de nombre parecido',async(
     await app.invoke('chooseProject',{id:initial.id});
     for(let i=1;i<10;i++)await app.invoke('createChat');
     const contacts=(await app.invoke('status')).chats;
-    const numbered=contacts.find(c=>/ \d+$/.test(c.name));
-    assert.ok(numbered);
-    const base=contacts.find(c=>c.name===numbered.name.replace(/ \d+$/,''));
-    await app.invoke('selectChat',{id:base.id});await app.invoke('join');await app.invoke('invite',{id:numbered.id});
+    const mentioned=contacts.at(-1),other=contacts[0];
+    assert.ok(mentioned&&other&&mentioned.name!==other.name);
+    await app.invoke('selectChat',{id:other.id});await app.invoke('join');await app.invoke('invite',{id:mentioned.id});
     const group=(await app.invoke('status')).groups[0];
-    await app.invoke('prompt',{chatId:group.id,text:`@${numbered.name.replace(/ /g,'-')} prueba`});
+    await app.invoke('prompt',{chatId:group.id,text:`@${mentioned.name} prueba`});
     await new Promise(r=>setTimeout(r,20));
-    assert.ok(app.prompts.some(p=>p.args.includes(group.sessionIds[numbered.id])));
-    assert.ok(!app.prompts.some(p=>p.args.includes(group.sessionIds[base.id])));
+    assert.ok(app.prompts.some(p=>p.args.includes(group.sessionIds[mentioned.id])));
+    assert.ok(!app.prompts.some(p=>p.args.includes(group.sessionIds[other.id])));
     await app.invoke('leave');
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });

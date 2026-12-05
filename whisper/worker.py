@@ -13,6 +13,15 @@ for stream in (sys.stdin, sys.stdout, sys.stderr):
 def emit(kind, **data):
     print(json.dumps({'type': kind, **data}, ensure_ascii=False), flush=True)
 
+def transcript_prompt():
+    try:
+        names = json.loads(os.environ.get('TALKTOPI_AGENT_NAMES', '[]'))
+    except (TypeError, ValueError):
+        names = []
+    names = [str(name) for name in names if isinstance(name, str) and name.strip()]
+    vocabulary = f" Nombres de agentes: {', '.join(names)}." if names else ''
+    return 'Conversación en español. TalkToPi, Pi, Whisper, agentes, llamada, chat.' + vocabulary
+
 def main():
     try:
         import numpy as np
@@ -107,7 +116,7 @@ def main():
                 emit('state', value='Transcribiendo')
                 try:
                     samples = np.concatenate(voice).astype(np.float32)
-                    segments, _ = model.transcribe(samples, language='es', beam_size=5, vad_filter=True, condition_on_previous_text=False, initial_prompt='Conversación en español. TalkToPi, Pi, Whisper, agentes, llamada, chat.')
+                    segments, _ = model.transcribe(samples, language='es', beam_size=5, vad_filter=True, condition_on_previous_text=False, initial_prompt=transcript_prompt())
                     text = ' '.join(s.text.strip() for s in segments).strip()
                     if text and enabled: emit('transcript', text=text)
                 except Exception as exc: emit('error', message=f'Transcripción: {exc}')

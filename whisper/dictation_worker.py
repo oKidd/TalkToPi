@@ -10,8 +10,31 @@ for stream in (sys.stdin, sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
 
 
+_emit_lock = threading.Lock()
+
+
 def emit(kind, **data):
-    print(json.dumps({"type": kind, **data}, ensure_ascii=False), flush=True)
+    with _emit_lock:
+        print(json.dumps({"type": kind, **data}, ensure_ascii=False), flush=True)
+
+
+def transcript_prompt(language):
+    prompts = {
+        "es": "Conversación en español. TalkToPi, Pi, Whisper, agentes, llamada, chat.",
+        "en": "Conversation in English. TalkToPi, Pi, Whisper, agents, call, chat.",
+        "pt": "Conversa em português. TalkToPi, Pi, Whisper, agentes, chamada, chat.",
+        "zh": "简体中文对话。TalkToPi、Pi、Whisper、智能体、通话、聊天。",
+        "ja": "日本語の会話。TalkToPi、Pi、Whisper、エージェント、通話、チャット。",
+        "ru": "Разговор на русском языке. TalkToPi, Pi, Whisper, агенты, звонок, чат.",
+        "fr": "Conversation en français. TalkToPi, Pi, Whisper, agents, appel, chat.",
+    }
+    try:
+        names = json.loads(os.environ.get("TALKTOPI_AGENT_NAMES", "[]"))
+    except (TypeError, ValueError):
+        names = []
+    names = [str(name) for name in names if isinstance(name, str) and name.strip()]
+    vocabulary = f" Agent names: {', '.join(names)}." if names else ""
+    return prompts.get(language, prompts["es"]) + vocabulary
 
 
 def merge_text(previous, current):
@@ -70,34 +93,77 @@ def main():
     voiced = 0
     noise_floor = 0.001
     last_partial_frame = 0
-    stable_text = ""
     stop_requested = False
+
+    language = os.environ.get("TALKTOPI_DICTATION_LANGUAGE", "es")
+    if language not in {"es", "en", "pt", "zh", "ja", "ru", "fr"}:
+        language = "es"
 
     def transcribe(samples, partial):
         audio = np.concatenate(samples).astype(np.float32)
         segments, _ = model.transcribe(
             audio,
-            language="es",
+            language=language,
             beam_size=1,
             vad_filter=not partial,
             condition_on_previous_text=False,
-            initial_prompt="Conversación en español. TalkToPi, Pi, Whisper, agentes, llamada, chat.",
+            initial_prompt=transcript_prompt(language),
         )
         return " ".join(segment.text.strip() for segment in segments).strip()
 
-    def finish_utterance():
-        nonlocal voice, silence, voiced, last_partial_frame, stable_text
-        if voiced >= 4 and voice:
-            emit("state", value="Transcribiendo frase…")
+    transcription_tasks = queue.Queue()
+    partial_lock = threading.Lock()
+    partial_pending = False
+    stable_text = {}
+    utterance_id = 0
+
+    def enqueue_partial(samples, current_id):
+        nonlocal partial_pending
+        with partial_lock:
+            if partial_pending:
+                return
+            partial_pending = True
+        transcription_tasks.put(("partial", samples, current_id))
+
+    def transcribe_worker():
+        nonlocal partial_pending
+        while True:
+            task = transcription_tasks.get()
             try:
-                text = transcribe(voice, False)
-                if text:
-                    emit("final", text=text)
-            except Exception as error:
-                emit("warning", message=f"Error al finalizar la transcripción: {error}")
+                if task is None:
+                    return
+                kind, samples, current_id = task
+                emit("state", value="Transcribiendo en directo…" if kind == "partial" else "Transcribiendo frase…")
+                try:
+                    text = transcribe(samples, kind == "partial")
+                    if text and kind == "partial":
+                        stable_text[current_id] = merge_text(stable_text.get(current_id, ""), text)
+                        emit("partial", text=stable_text[current_id])
+                    elif text:
+                        emit("final", text=text)
+                except Exception as error:
+                    label = "en la transcripción en directo" if kind == "partial" else "al finalizar la transcripción"
+                    emit("warning", message=f"Error {label}: {error}")
+                finally:
+                    if kind == "partial":
+                        with partial_lock:
+                            partial_pending = False
+                    else:
+                        stable_text.pop(current_id, None)
+                    emit("state", value="Escuchando…")
+            finally:
+                transcription_tasks.task_done()
+
+    transcriber = threading.Thread(target=transcribe_worker, daemon=True)
+    transcriber.start()
+
+    def finish_utterance():
+        nonlocal voice, silence, voiced, last_partial_frame, utterance_id
+        if voiced >= 4 and voice:
+            transcription_tasks.put(("final", voice.copy(), utterance_id))
+            utterance_id += 1
         voice = []
         silence = voiced = last_partial_frame = 0
-        stable_text = ""
         emit("state", value="Escuchando…")
 
     try:
@@ -128,27 +194,23 @@ def main():
                 silence = 0
             else:
                 silence += 1
-            # Transcribe only the newly spoken ~1 second, with a short overlap; this avoids
+            # Transcribe only the newly spoken ~0.7 seconds, with a short overlap; this avoids
             # repeatedly reprocessing the entire sentence and accumulating latency.
-            if voiced >= 6 and len(voice) - last_partial_frame >= 10:
+            if voiced >= 6 and len(voice) - last_partial_frame >= 7:
                 start = max(0, last_partial_frame - 4)
                 recent = voice[start:]
                 last_partial_frame = len(voice)
-                emit("state", value="Transcribiendo en directo…")
-                try:
-                    new_text = transcribe(recent, True)
-                    if new_text:
-                        stable_text = merge_text(stable_text, new_text)
-                        emit("partial", text=stable_text)
-                except Exception as error:
-                    emit("warning", message=f"Error en transcripción en directo: {error}")
-                emit("state", value="Escuchando…")
+                enqueue_partial(recent, utterance_id)
             if silence >= 8:
                 finish_utterance()
     finally:
         if stream:
             stream.stop()
             stream.close()
+    transcription_tasks.join()
+    transcription_tasks.put(None)
+    transcription_tasks.join()
+    transcriber.join(timeout=5)
     return 0
 
 

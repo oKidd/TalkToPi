@@ -15,17 +15,27 @@ const { pathToFileURL, fileURLToPath } = require('node:url');
 const os = require('node:os');
 const { resolvePiInvocation } = require('./pi-runtime.cjs');
 const { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary } = require('./git-status.cjs');
+const { fetchDiscoveryItems, translateDiscoveryItems } = require('./discovery-feed.cjs');
 
 let win, worker, dictationWorker=null, dictationWorkerChatId='', workerReady = false, workerModelReady=false, workerReadyTimer=null, connected = false, dialing = false, dialingTargetId='', muted = false, allowClose = false, closePromptOpen = false, alwaysAllowSensitiveActions = false;
 let appUpdate={status:'idle',currentVersion:typeof app?.getVersion==='function'?app.getVersion():'',version:'',percent:0,error:''};
-let chats = [], groups = [], selectedId = '', activeGroupId = '', participantIds = [], focusedId = '', deafenedIds = [], inputDevice = null, inputDevices = [], notificationBadgeCount=0;
+let chats = [], groups = [], selectedId = '', activeGroupId = '', participantIds = [], focusedId = '', deafenedIds = [], inputDevice = null, inputDevices = [], notificationBadgeCount=0, toolUsage=[];
 let voiceEngine = 'edge', whisperModel = 'small', modelPreference = '', activity = 'Listo', errorText = '', level = 0, generation = 0, speechId = 0, speechTimer, speechChatId = '';
 const clients = new Map(), starting = new Map(), groupPromptQueues = new Map(), privatePromptQueues = new Map(), pendingGroupMessages = new Map(), pendingApprovals = new Map(), projectServers = new Map(), projectTerminalLogs = new Map(), projectTerminalWindows = new Map(), projectTerminalErrorCounts = new Map(), projectTerminalDismissed = new Set(), agentActivityLogs = new Map(), agentTerminalWindows = new Map();
 function resourceUsage(){const metrics=app.getAppMetrics(),cpuPercent=Math.min(100,Math.round(metrics.reduce((sum,item)=>sum+(item.cpu?.percentCPUUsage||0),0))),memory=metrics.reduce((sum,item)=>sum+(item.memory?.workingSetSize||0),0)*1024,total=os.totalmem();return {cpuPercent,memoryMB:Math.round(memory/1024/1024),memoryPercent:total?Math.min(100,Math.round(memory/total*100)):0};}
 const speechQueue = [];
 const simultaneousSpeechIds = new Map();
+const terminalLogSizes=new WeakMap();
+function appendBoundedLog(logs,entry,maxEntries,maxCharacters){
+  let size=terminalLogSizes.get(logs);
+  if(size===undefined){size=logs.reduce((total,item)=>total+item.text.length,0);}
+  logs.push(entry);size+=entry.text.length;
+  while(logs.length>maxEntries||size>maxCharacters){size-=logs.shift().text.length;}
+  terminalLogSizes.set(logs,size);
+}
 const avatarColors=['#7254c8','#287f82','#3e69b5','#a44972','#b45d35','#668b3c','#397a9b','#9b4c4c','#8560a8','#9a7a2f'];
 const randomAgentColor=used=>{const available=avatarColors.filter(color=>!used.has(color));return available.length?available[Math.floor(Math.random()*available.length)]:avatarColors[Math.floor(Math.random()*avatarColors.length)];};
+const agentNamePool=['Alex','Alma','Amaya','Ariel','Belen','Beto','Bruno','Celia','Clara','Dalia','Dante','Dario','Diego','Elena','Elio','Enzo','Eva','Fabio','Gael','Gala','Hugo','Ines','Iris','Jaime','Julia','Lara','Leo','Lia','Luca','Maia','Mara','Max','Mia','Milo','Nadia','Noa','Nora','Olga','Olivia','Otto','Pablo','Rafa','Rita','Rocio','Sami','Sara','Tadeo','Tania','Teo','Uma','Vera','Yago','Zoe'];
 const profiles = [
   {name:'Luna',voice:'es-MX-DaliaNeural',accent:'com.mx'}, {name:'Nico',voice:'es-MX-JorgeNeural',accent:'com.mx'},
   {name:'Sol',voice:'es-ES-ElviraNeural',accent:'es'}, {name:'Teo',voice:'es-ES-AlvaroNeural',accent:'es'},
@@ -65,14 +75,28 @@ const dataFile = () => path.join(app.getPath('userData'),'chats.json');
 const settingsFile = () => path.join(app.getPath('userData'),'settings.json');
 const chatById = id => chats.find(c => c.id === id);
 const groupById = id => groups.find(g => g.id === id);
-function persist() {
-  const file=dataFile();fs.mkdirSync(path.dirname(file),{recursive:true});
-  const temporary=file+'.tmp';fs.writeFileSync(temporary,JSON.stringify({version:2,selectedId,muted,inputDevice,voiceEngine,whisperModel,modelPreference,chats,groups}), 'utf8');
-  fs.renameSync(temporary,file);
+let persistTimer=null,persistDirty=false,persistQueue=Promise.resolve();
+function queuePersistSnapshot(){
+  persistDirty=false;
+  const file=dataFile(),temporary=file+'.tmp',contents=JSON.stringify({version:2,selectedId,muted,inputDevice,voiceEngine,whisperModel,modelPreference,chats,groups,toolUsage});
+  persistQueue=persistQueue.then(async()=>{await fs.promises.mkdir(path.dirname(file),{recursive:true});await fs.promises.writeFile(temporary,contents,'utf8');await fs.promises.rename(temporary,file);}).catch(error=>console.error('No se pudieron guardar los chats:',error));
+  return persistQueue;
+}
+function persist(){
+  persistDirty=true;
+  if(persistTimer!==null)clearTimeout(persistTimer);
+  persistTimer=setTimeout(()=>{persistTimer=null;if(persistDirty)void queuePersistSnapshot();},60);
+  persistTimer.unref?.();
+}
+function flushPersist(){
+  if(persistTimer!==null){clearTimeout(persistTimer);persistTimer=null;}
+  if(persistDirty)void queuePersistSnapshot();
+  return persistQueue;
 }
 function newProfile(){
   // Cinco tonos discretos: variaciones audibles pero naturales. Primero se usan
   // las ocho voces; después solo se reutiliza una voz con un tono nuevo.
+  // El nombre se toma al azar de un vocabulario fonéticamente claro y nunca se repite.
   const pitches=[.96,.98,1,1.02,1.04];
   const usedVoices=new Set(chats.map(c=>c.voice));
   const usedVoicePitch=new Set(chats.map(c=>`${c.voice}:${c.pitch}`));
@@ -84,9 +108,10 @@ function newProfile(){
   const fresh=available.filter(p=>!usedVoices.has(p.voice));
   const pool=fresh.length?fresh:available;
   const profile=pool[Math.floor(Math.random()*pool.length)];
-  const usedNames=new Set(chats.map(c=>c.name));
-  let name=profile.name;
-  if(usedNames.has(name)){let suffix=2;while(usedNames.has(`${name} ${suffix}`))suffix++;name=`${name} ${suffix}`;}
+  const usedNames=new Set(chats.map(c=>c.name.toLocaleLowerCase()));
+  const names=agentNamePool.filter(name=>!usedNames.has(name.toLocaleLowerCase()));
+  if(!names.length)throw Error('Se agotaron los nombres cortos disponibles para nuevos agentes.');
+  const name=names[Math.floor(Math.random()*names.length)];
   return {name,voice:profile.voice,accent:profile.accent,pitch:profile.pitch};
 }
 function loadData(){
@@ -97,6 +122,7 @@ function loadData(){
     chats=data.chats.filter(c=>typeof c.id==='string'&&typeof c.sessionId==='string'&&typeof c.project==='string'&&Array.isArray(c.messages));
     for(const chat of chats){if(typeof chat.launchCommand!=='string')chat.launchCommand=detectProjectLaunchCommand(chat.project);if(!Number.isFinite(chat.createdAt)){const firstMessageTime=chat.messages.reduce((earliest,message)=>Number.isFinite(message?.time)?Math.min(earliest,message.time):earliest,Infinity);chat.createdAt=Number.isFinite(firstMessageTime)?firstMessageTime:null;}if(!Number.isInteger(chat.compactionCount)||chat.compactionCount<0)chat.compactionCount=0;}
     groups=(Array.isArray(data.groups)?data.groups:[]).filter(g=>typeof g.id==='string'&&Array.isArray(g.memberIds)&&Array.isArray(g.messages)&&g.sessionIds);
+    toolUsage=(Array.isArray(data.toolUsage)?data.toolUsage:[]).filter(item=>typeof item?.name==='string'&&Number.isFinite(item.time)).slice(-5000);
     for(const group of groups){group.cursors ||= {};group.color ||= '#7056c8';}
     const usedColors=new Set();let colorsChanged=false;for(const chat of chats){if(!avatarColors.includes(chat.color)||usedColors.has(chat.color)){chat.color=randomAgentColor(usedColors);colorsChanged=true;}usedColors.add(chat.color);}if(colorsChanged)persist();
     selectedId=(chatById(data.selectedId)||groupById(data.selectedId))?.id||chats[0]?.id||'';
@@ -125,11 +151,17 @@ if(autoUpdater){
   autoUpdater.on('update-downloaded',info=>{publishAppUpdate({status:'downloaded',version:info.version,percent:100,error:''});setTimeout(()=>{allowClose=true;autoUpdater.quitAndInstall(false,true);},1200);});
   autoUpdater.on('error',error=>publishAppUpdate({status:'error',error:String(error?.message||error)}));
 }
-function summaries(){return chats.map(c=>{const related=[...clients.values()].filter(item=>item.chat.id===c.id);const client=related.find(item=>item.busy)||clients.get(c.id);return {id:c.id,name:c.name,color:c.color||'#7254c8',role:c.role||'',project:c.project,launchCommand:c.launchCommand||'',sessionId:c.sessionId,voice:c.voice,accent:c.accent,pitch:c.pitch,createdAt:Number.isFinite(c.createdAt)?c.createdAt:null,compactionCount:Number.isInteger(c.compactionCount)?c.compactionCount:0,messageCount:c.messages.length,busy:related.some(item=>item.busy),connected:related.some(item=>item.child.exitCode===null&&!item.child.killed),activity:client?.activity||'',model:client?.model||'',contextPercent:client?.contextPercent??c.contextPercent??null,compacting:!!client?.compacting,lastMessage:c.messages.at(-1)?.text||'',lastMessageSender:c.messages.at(-1)?.who==='you'?'Tú':c.name};});}
+function summaries(){return chats.map(c=>{const related=[...clients.values()].filter(item=>item.chat.id===c.id);const client=related.find(item=>item.busy)||clients.get(c.id);return {id:c.id,name:c.name,color:c.color||'#7254c8',role:c.role||'',project:c.project,launchCommand:c.launchCommand||'',sessionId:c.sessionId,voice:c.voice,accent:c.accent,pitch:c.pitch,createdAt:Number.isFinite(c.createdAt)?c.createdAt:null,compactionCount:Number.isInteger(c.compactionCount)?c.compactionCount:0,messageCount:c.messages.length,busy:related.some(item=>item.busy),connected:related.some(item=>item.child.exitCode===null&&!item.child.killed),activity:client?.activity||'',model:client?.model||c.modelPreference||'',thinkingLevel:client?.thinkingLevel||c.thinkingLevel||'off',contextPercent:client?.contextPercent??c.contextPercent??null,compacting:!!client?.compacting,lastMessage:c.messages.at(-1)?.text||'',lastMessageSender:c.messages.at(-1)?.who==='you'?'Tú':c.name};});}
 function groupSummaries(){return groups.map(g=>{const busyMemberIds=[...new Set([...clients.values()].filter(client=>client.group?.id===g.id&&client.busy).map(client=>client.chat.id))];const last=g.messages.at(-1);const sender=last?.who==='you'?'Tú':chatById(last?.agentId)?.name||last?.name||'';return {id:g.id,name:g.name,icon:g.icon||'hash',color:g.color||'#7056c8',memberIds:g.memberIds,sessionIds:g.sessionIds,busyMemberIds,lastMessage:last?.text||'',lastMessageSender:sender,busy:busyMemberIds.length>0};});}
 function queuedPromptSummaries(){const items=[];for(const [key,queue] of privatePromptQueues){const client=clients.get(key);for(const item of queue)items.push({id:item.id,conversationId:client?.chat.id||key,agentName:client?.chat.name||'',text:item.text,imageCount:item.images?.length||0});}for(const [key,queue] of groupPromptQueues){const client=clients.get(key);for(const item of queue){const message=item.groupId&&groupById(item.groupId)?.messages.find(value=>value.id===item.messageId);const pending=pendingGroupMessages.get(item.messageId);items.push({id:item.messageId,conversationId:item.groupId,agentName:client?.chat.name||'',text:message?.text||pending?.text||'',imageCount:message?.images?.length||pending?.images?.length||item.images?.length||0});}}return items;}
+function discoveryWeeklyStats(){const since=Date.now()-7*86400000,agentCounts=new Map(),projectCounts=new Map();let characters=0,userMessages=0;for(const chat of chats){let count=0;for(const message of chat.messages||[]){if(!Number.isFinite(message.time)||message.time<since)continue;characters+=String(message.text||'').length;if(message.who==='you'){userMessages++;count++;}}if(count){agentCounts.set(chat.id,{id:chat.id,name:chat.name,count});if(chat.project)projectCounts.set(chat.project,(projectCounts.get(chat.project)||0)+count);}}for(const group of groups)for(const message of group.messages||[])if(Number.isFinite(message.time)&&message.time>=since)characters+=String(message.text||'').length;const tools=new Map();for(const item of toolUsage)if(item.time>=since)tools.set(item.name,(tools.get(item.name)||0)+1);return {since,approxTokens:Math.ceil(characters/4),userMessages,topAgents:[...agentCounts.values()].sort((a,b)=>b.count-a.count).slice(0,3),topProjects:[...projectCounts].map(([project,count])=>({project,name:path.basename(project.replace(/[\\/]$/,''))||project,count})).sort((a,b)=>b.count-a.count).slice(0,5),topTools:[...tools].map(([name,count])=>({name,count})).sort((a,b)=>b.count-a.count).slice(0,5)};}
 function status(){return {chats:summaries(),groups:groupSummaries(),runningProjectIds:[...projectServers.keys()],projectTerminalIds:[...projectTerminalLogs.keys()],projectTerminalErrorCounts:Object.fromEntries(projectTerminalErrorCounts),promptQueue:queuedPromptSummaries(),activePrompts:[...clients.values()].filter(client=>client.activePromptMessageId).map(client=>({id:client.activePromptMessageId,conversationId:client.group?.id||client.chat.id})),selectedId,dialingTargetId,activeGroupId,participantIds:[...participantIds],focusedId,deafenedIds:[...deafenedIds],speechChatId,connected,dialing,muted,workerReady,voiceEngine,whisperModel,modelPreference,inputDevice,inputDevices,level,activity,error:errorText};}
-function notify(){send('status',status());}
+let statusNotifyTimer=null;
+function notify(){
+  if(statusNotifyTimer!==null)return;
+  statusNotifyTimer=setTimeout(()=>{statusNotifyTimer=null;send('status',status());},24);
+  statusNotifyTimer.unref?.();
+}
 function setNotificationBadge(count){
   notificationBadgeCount=Math.max(0,Math.floor(Number(count)||0));
   if(process.platform==='win32'&&win&&!win.isDestroyed?.()&&typeof win.setOverlayIcon==='function'){
@@ -145,7 +177,7 @@ function setActivity(text){activity=text;notify();}
 function fail(message){errorText=String(message);send('diagnostic',errorText);notify();}
 function clearProjectTerminalHistory(chatId){projectTerminalLogs.delete(chatId);projectTerminalErrorCounts.delete(chatId);}
 function appendProjectTerminalLog(chatId,stream,text){
-  const value=String(text||'');if(!value)return;const logs=projectTerminalLogs.get(chatId)||[],clean=value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,''),entry={id:randomUUID(),time:Date.now(),stream,text:clean};logs.push(entry);let size=logs.reduce((sum,item)=>sum+item.text.length,0);while(logs.length>5000||size>1_000_000){size-=logs.shift().text.length;}projectTerminalLogs.set(chatId,logs);const isErrorLine=line=>!(/\b(?:0|no)\s+errors?\b/i.test(line))&&/\b(?:error|err!|failed|failure|exception|traceback|fatal|uncaught|rejected)\b/i.test(line),newErrors=stream==='system'?0:clean.split(/\r\n|\n|\r/).filter(isErrorLine).length,errorCount=(projectTerminalErrorCounts.get(chatId)||0)+newErrors;projectTerminalErrorCounts.set(chatId,errorCount);const terminal=projectTerminalWindows.get(chatId);if(terminal&&!terminal.isDestroyed())terminal.webContents.send('talk:project-log',{chatId,entry,running:projectServers.has(chatId),stopping:!!projectServers.get(chatId)?.stopping,errorCount});if(newErrors)notify();
+  const value=String(text||'');if(!value)return;const logs=projectTerminalLogs.get(chatId)||[],clean=value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,''),entry={id:randomUUID(),time:Date.now(),stream,text:clean};appendBoundedLog(logs,entry,5000,1_000_000);projectTerminalLogs.set(chatId,logs);const isErrorLine=line=>!(/\b(?:0|no)\s+errors?\b/i.test(line))&&/\b(?:error|err!|failed|failure|exception|traceback|fatal|uncaught|rejected)\b/i.test(line),newErrors=stream==='system'?0:clean.split(/\r\n|\n|\r/).filter(isErrorLine).length,errorCount=(projectTerminalErrorCounts.get(chatId)||0)+newErrors;projectTerminalErrorCounts.set(chatId,errorCount);const terminal=projectTerminalWindows.get(chatId);if(terminal&&!terminal.isDestroyed())terminal.webContents.send('talk:project-log',{chatId,entry,running:projectServers.has(chatId),stopping:!!projectServers.get(chatId)?.stopping,errorCount});if(newErrors)notify();
 }
 function projectTerminalState(chatId){const chat=chatById(chatId);if(!chat)throw Error('Agente no encontrado');const server=projectServers.get(chatId);return {chatId,name:path.basename(chat.project||'')||chat.name,project:chat.project,command:chat.launchCommand||'',running:!!server,stopping:!!server?.stopping,errorCount:projectTerminalErrorCounts.get(chatId)||0,logs:projectTerminalLogs.get(chatId)||[]};}
 function projectFilePath(project,relative=''){
@@ -163,7 +195,7 @@ function openProjectTerminal(chatId){
   if(!app.isPackaged)void terminal.loadURL(`http://127.0.0.1:5173/?project-terminal=${encodeURIComponent(chatId)}`);else void terminal.loadFile(path.join(__dirname,'../dist/index.html'),{query:{'project-terminal':chatId}});notify();return true;
 }
 function appendAgentActivityLog(chatId,stream,text){
-  const value=String(text||'');if(!value)return;const logs=agentActivityLogs.get(chatId)||[],entry={id:randomUUID(),time:Date.now(),stream,text:value};logs.push(entry);let size=logs.reduce((sum,item)=>sum+item.text.length,0);while(logs.length>3000||size>750_000){size-=logs.shift().text.length;}agentActivityLogs.set(chatId,logs);const terminal=agentTerminalWindows.get(chatId);if(terminal&&!terminal.isDestroyed())terminal.webContents.send('talk:agent-log',{chatId,entry,busy:[...clients.values()].some(client=>client.chat.id===chatId&&client.busy)});
+  const value=String(text||'');if(!value)return;const logs=agentActivityLogs.get(chatId)||[],entry={id:randomUUID(),time:Date.now(),stream,text:value};appendBoundedLog(logs,entry,3000,750_000);agentActivityLogs.set(chatId,logs);const terminal=agentTerminalWindows.get(chatId);if(terminal&&!terminal.isDestroyed())terminal.webContents.send('talk:agent-log',{chatId,entry,busy:[...clients.values()].some(client=>client.chat.id===chatId&&client.busy)});
 }
 function agentTerminalState(chatId){const chat=chatById(chatId);if(!chat)throw Error('Agente no encontrado');return {chatId,name:chat.name,project:chat.project,command:'Actividad de Pi · herramientas, cambios y resultados',running:[...clients.values()].some(client=>client.chat.id===chatId&&client.busy),logs:agentActivityLogs.get(chatId)||[]};}
 function openAgentTerminal(chatId){
@@ -311,6 +343,7 @@ function piRecord(client,r){
   }
   if(r.type==='tool_execution_update'){const partial=formatAgentToolResult(r.partialResult);if(partial)appendAgentActivityLog(client.chat.id,'output',`${partial}\r\n`);}
   if(r.type==='tool_execution_end'){
+    if(typeof r.toolName==='string'&&r.toolName){toolUsage.push({name:r.toolName,time:Date.now()});toolUsage=toolUsage.filter(item=>item.time>Date.now()-30*86400000).slice(-5000);persist();}
     const result=formatAgentToolResult(r.result);appendAgentActivityLog(client.chat.id,r.isError?'error':'output',`${r.isError?'✖':'✔'} ${r.toolName}${Number.isFinite(r.durationMs)?` · ${Math.round(r.durationMs)} ms`:''}${result?`\r\n${result}`:''}\r\n`);
     client.activeTools?.delete(r.toolCallId);const active=[...(client.activeTools?.values()||[])].at(-1);
     client.activity=active?formatToolActivity(client,active.name,active.args):'Pensando';notify();
@@ -348,12 +381,12 @@ async function ensurePi(chat,group){
   const task=(async()=>{
     const args=['--mode','rpc','--session-id',group?group.sessionIds[chat.id]:chat.sessionId,
       '--extension',permissionExtensionPath(),
-      ...(modelPreference?['--model',modelPreference]:[]),
-      '--append-system-prompt',`En TalkToPi te llamas ${chat.name}. Reconoce ese nombre como el tuyo.${chat.role?` Tu rol asignado es: ${chat.role}. Actúa de acuerdo con ese rol y prioriza las tareas relacionadas con él, sin dejar de responder a instrucciones explícitas del usuario.`:''} Trabajas en el proyecto ${chat.project}. Cuando el usuario se dirija a ti, responde como ${chat.name}, agente Pi de este chat; no te hagas pasar por otros agentes de la llamada.`];
+      ...((chat.modelPreference||modelPreference)?['--model',chat.modelPreference||modelPreference]:[]),
+      '--append-system-prompt',`En TalkToPi te llamas ${chat.name}. Es un nombre breve, único y elegido para que el dictado pueda reconocerte; usa exactamente este nombre y reconócelo como el tuyo.${chat.role?` Tu rol asignado es: ${chat.role}. Actúa de acuerdo con ese rol y prioriza las tareas relacionadas con él, sin dejar de responder a instrucciones explícitas del usuario.`:''} Trabajas en el proyecto ${chat.project}. Cuando el usuario se dirija a ti, responde como ${chat.name}, agente Pi de este chat; no te hagas pasar por otros agentes de la llamada.`];
     if(group||!chat.legacy)args.push('--session-dir',path.join(app.getPath('userData'),'sessions'));
     const invocation=piInvocation(args);
     const child=spawn(invocation.command,invocation.args,{cwd:chat.project,env:invocation.env,windowsHide:true,stdio:['pipe','pipe','pipe']});
-    const client={key,chat,group,child,pending:new Map(),model:'',contextWindow:0,contextPercent:chat.contextPercent??null,compacting:false,activity:'Conectando con Pi',busy:false,lastText:'',turnError:''};
+    const client={key,chat,group,child,pending:new Map(),model:'',thinkingLevel:'off',contextWindow:0,contextPercent:chat.contextPercent??null,compacting:false,activity:'Conectando con Pi',busy:false,lastText:'',turnError:''};
     clients.set(key,client);notify();
     let startupError;
     child.on('error',e=>{startupError=e;for(const p of client.pending.values()){clearTimeout(p.timer);p.reject(e);}client.pending.clear();});
@@ -367,7 +400,7 @@ async function ensurePi(chat,group){
     try{
       const state=await command(client,'get_state',{},60000);
       if(!state?.model?.id)throw Error('No hay un modelo seleccionado en Pi');
-      client.model=`${state.model.provider}/${state.model.id}`;client.contextWindow=Number(state.model.contextWindow)||0;client.activity='Listo';
+      client.model=`${state.model.provider}/${state.model.id}`;client.thinkingLevel=state.thinkingLevel||'off';client.contextWindow=Number(state.model.contextWindow)||0;if(chat.thinkingLevel&&chat.thinkingLevel!==client.thinkingLevel){await command(client,'set_thinking_level',{level:chat.thinkingLevel});client.thinkingLevel=chat.thinkingLevel;}client.activity='Listo';
       // Conciliar con Pi en cada arranque: conserva el historial local completo incluso
       // después de compactar y recupera mensajes finalizados tras un cierre abrupto.
       const history=await command(client,'get_messages',{},60000);
@@ -525,14 +558,14 @@ async function prompt(chatId,text,source='text',rawImages=[]){
   text=String(text||'').trim();const images=validateImages(rawImages);if(!text&&!images.length)throw Error('Mensaje vacío');
   if(!text)text='¿Qué aparece en esta imagen?';
   const client=await ensurePi(chat);if(connected&&participantIds.includes(chat.id))pauseMic();
-  const queue=privatePromptQueues.get(client.key)||[];const id=randomUUID();queue.push({id,text,source,images});privatePromptQueues.set(client.key,queue);notify();runPrivatePromptQueue(client);
+  const queue=privatePromptQueues.get(client.key)||[];const id=randomUUID();queue.push({id,text,source,images});privatePromptQueues.set(client.key,queue);runPrivatePromptQueue(client);notify();
 }
 async function retryPrompt(chatId,messageId){
   const chat=chatById(chatId);if(!chat)throw Error('Chat no encontrado');
   const message=chat.messages.find(item=>item.id===messageId&&item.who==='you');if(!message)throw Error('Mensaje no encontrado');
   const client=await ensurePi(chat);
   if(client.activePromptMessageId===messageId||(privatePromptQueues.get(client.key)||[]).some(item=>item.id===messageId))return status();
-  const queue=privatePromptQueues.get(client.key)||[];queue.push({id:message.id,text:message.text,source:message.source,images:message.images||[],existing:true});privatePromptQueues.set(client.key,queue);notify();runPrivatePromptQueue(client);return status();
+  const queue=privatePromptQueues.get(client.key)||[];queue.push({id:message.id,text:message.text,source:message.source,images:message.images||[],existing:true});privatePromptQueues.set(client.key,queue);runPrivatePromptQueue(client);notify();return status();
 }
 const mentionFor = chat => chat.name.replace(/\s+/g,'-');
 function mentionedAgents(group,text){
@@ -574,7 +607,7 @@ async function groupPrompt(groupId,text,source='text',rawImages=[],targetedIds=n
   sessions.forEach(client=>{
     const queue=groupPromptQueues.get(client.key)||[];queue.push({groupId:group.id,messageId,images});groupPromptQueues.set(client.key,queue);
   });
-  notify();sessions.forEach(runGroupPromptQueue);
+  sessions.forEach(runGroupPromptQueue);notify();
 }
 function voiceTarget(text){
   const byLongestName=[...participantIds].sort((a,b)=>(chatById(b)?.name.length||0)-(chatById(a)?.name.length||0));
@@ -588,10 +621,11 @@ function voiceTarget(text){
   if(group)return {chatIds:listening.filter(id=>group.memberIds.includes(id)),text};
   return {chatIds:listening,text};
 }
-function startLiveDictation(chatId){
+function startLiveDictation(chatId,language='es'){
   if(connected||dialing)throw Error('El dictado directo está disponible fuera de las llamadas.');
   const workerChatId=String(chatId||'');if(dictationWorker){if(dictationWorkerChatId===workerChatId)return true;dictationWorker.kill();dictationWorker=null;}
-  const child=spawn(python(),['-u',whisperFile('dictation_worker.py')],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_WHISPER_MODEL:whisperModel,TALKTOPI_DICTATION_MODEL:'tiny',...(inputDevice===null?{}:{TALKTOPI_INPUT_DEVICE:String(inputDevice)})},stdio:['pipe','pipe','pipe']});dictationWorker=child;dictationWorkerChatId=workerChatId;
+  const targetGroup=groupById(workerChatId),agentNames=(targetGroup?targetGroup.memberIds:[workerChatId]).map(id=>chatById(id)?.name).filter(Boolean),dictationLanguage=['es','en','pt','zh','ja','ru','fr'].includes(language)?language:'es';
+  const child=spawn(python(),['-u',whisperFile('dictation_worker.py')],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_WHISPER_MODEL:whisperModel,TALKTOPI_DICTATION_MODEL:'tiny',TALKTOPI_DICTATION_LANGUAGE:dictationLanguage,TALKTOPI_AGENT_NAMES:JSON.stringify(agentNames),...(inputDevice===null?{}:{TALKTOPI_INPUT_DEVICE:String(inputDevice)})},stdio:['pipe','pipe','pipe']});dictationWorker=child;dictationWorkerChatId=workerChatId;
   child.on('error',error=>send('dictation',{type:'error',chatId:workerChatId,message:`No se pudo iniciar Whisper: ${error.message}`}));
   child.on('exit',code=>{if(dictationWorker===child){dictationWorker=null;dictationWorkerChatId='';send('dictation',{type:'stopped',chatId:workerChatId,code});}});
   child.stderr.on('data',buffer=>{const text=String(buffer).trim();if(text)send('diagnostic',`Dictado Whisper: ${text.slice(0,500)}`);});
@@ -600,7 +634,8 @@ function startLiveDictation(chatId){
 function stopLiveDictation(chatId){if(!dictationWorker)return false;if(chatId&&String(chatId)!==dictationWorkerChatId)throw Error('El dictado pertenece a otra conversación.');if(dictationWorker.stdin.writable)dictationWorker.stdin.write(JSON.stringify({type:'stop'})+'\n');return true;}
 function startWorker(){return new Promise(resolve=>{
   workerReady=false;workerModelReady=false;
-  const child=spawn(python(),['-u',whisperFile('worker.py')],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_WHISPER_MODEL:whisperModel,...(inputDevice===null?{}:{TALKTOPI_INPUT_DEVICE:String(inputDevice)})},stdio:['pipe','pipe','pipe']});worker=child;
+  const agentNames=participantIds.map(id=>chatById(id)?.name).filter(Boolean);
+  const child=spawn(python(),['-u',whisperFile('worker.py')],{windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8',TALKTOPI_WHISPER_MODEL:whisperModel,TALKTOPI_AGENT_NAMES:JSON.stringify(agentNames),...(inputDevice===null?{}:{TALKTOPI_INPUT_DEVICE:String(inputDevice)})},stdio:['pipe','pipe','pipe']});worker=child;
   let modelReady=false;const timer=setTimeout(()=>{if(!modelReady){child.kill();fail('Whisper no terminó de cargar en 3 minutos');}},180000);
   child.on('error',e=>{clearTimeout(timer);fail(`Python: ${e.message}`);});
   child.on('exit',code=>{clearTimeout(timer);if(worker===child){worker=null;workerReady=false;workerModelReady=false;clearTimeout(workerReadyTimer);workerReadyTimer=null;if(connected)fail(`Whisper se cerró (${code})`);notify();}});
@@ -751,22 +786,15 @@ async function generateGitCommitMessage(chat){
 }
 async function chooseAgentAvatar(chatId){
   const chat=chatById(String(chatId||''));if(!chat)throw Error('No se encontró el agente para elegir avatar.');
-  const directory=piPackageDirectory(),entry=path.join(directory,'dist','index.js');
-  const [{ModelRuntime},{SettingsManager},{getAgentDir}]=await Promise.all([import(pathToFileURL(entry).href),import(pathToFileURL(path.join(directory,'dist','core','settings-manager.js')).href),import(pathToFileURL(path.join(directory,'dist','config.js')).href)]);
-  const resolvedAgentDir=getAgentDir(),settings=SettingsManager.create(chat.project||process.cwd(),resolvedAgentDir),runtime=await ModelRuntime.create({authPath:path.join(resolvedAgentDir,'auth.json'),modelsPath:path.join(resolvedAgentDir,'models.json'),refreshOnCreate:false});
-  try{
-    const available=await runtime.getAllAvailable(),configured=[...clients.values()].find(client=>client.chat.id===chat.id)?.model||modelPreference,provider=settings.getDefaultProvider(),defaultModel=settings.getDefaultModel(),defaultRef=defaultModel?(defaultModel.includes('/')?defaultModel:provider?`${provider}/${defaultModel}`:''):'';
-    const findModel=ref=>{if(!ref)return undefined;const separator=ref.indexOf('/');if(separator<1)return available.find(model=>model.id===ref);return available.find(model=>model.provider===ref.slice(0,separator)&&model.id===ref.slice(separator+1));};
-    const model=configured?findModel(configured):(findModel(defaultRef)||available[0]);if(!model)throw Error('No hay un modelo de Pi disponible para elegir el avatar.');
-    const styles=['adventurer','avataaars','bottts','croodles','fun-emoji','lorelei','micah','notionists','open-peeps','personas','pixel-art','thumbs'];
-    const prompt=`Eres ${chat.name}, un agente de Pi${chat.role?` con rol de ${chat.role}`:''}. Elige tu propio avatar visual. Selecciona el estilo de ilustración que mejor te represente de esta lista: ${styles.join(', ')}. Inventa también un seed corto, único y creativo. Responde únicamente JSON válido con las propiedades "style" y "seed". No incluyas explicaciones.`;
-    const response=await runtime.completeSimple(model,{messages:[{role:'user',content:prompt}]},{maxTokens:100,signal:AbortSignal.timeout(45000)});
-    const text=Array.isArray(response.content)?response.content.filter(part=>part?.type==='text'&&typeof part.text==='string').map(part=>part.text).join('').trim():'';
-    const json=text.match(/\{[\s\S]*\}/)?.[0];if(!json)throw Error('El agente no devolvió una elección de avatar válida.');const choice=JSON.parse(json),style=styles.includes(choice.style)?choice.style:'bottts',seed=String(choice.seed||chat.name).slice(0,80);
-    const url=new URL(`https://api.dicebear.com/9.x/${style}/webp`);url.searchParams.set('seed',seed);url.searchParams.set('size','256');url.searchParams.set('backgroundColor','b6e3f4,c0aede,d1d4f9');
-    const image=await fetch(url,{signal:AbortSignal.timeout(25000)});if(!image.ok)throw Error(`El servicio de avatares respondió HTTP ${image.status}.`);const bytes=Buffer.from(await image.arrayBuffer());if(bytes.length>2_000_000)throw Error('El avatar descargado supera el tamaño permitido.');
-    return `data:${image.headers.get('content-type')||'image/webp'};base64,${bytes.toString('base64')}`;
-  }finally{await runtime.settleCredentialWrites().catch(()=>{});}
+  const url=new URL(`https://api.dicebear.com/11.x/jonna/svg`);
+  url.searchParams.set('seed',chat.name);
+  url.searchParams.set('backgroundColor','');
+  url.searchParams.set('size','256');
+  const image=await fetch(url,{signal:AbortSignal.timeout(25000)});
+  if(!image.ok)throw Error(`El servicio de avatares respondió HTTP ${image.status}.`);
+  const bytes=Buffer.from(await image.arrayBuffer());
+  if(bytes.length>2_000_000)throw Error('El avatar descargado supera el tamaño permitido.');
+  return `data:${image.headers.get('content-type')||'image/svg+xml'};base64,${bytes.toString('base64')}`;
 }
 async function providerAuthStatus(){return Promise.all(knownPiProviders.map(async([provider,name])=>{try{const {out}=await runPi(['auth','check','--provider',provider,'--json']);const result=JSON.parse(out);return {provider,name,status:result.status==='ready'?'ready':result.status==='invalid'?'invalid':'not_ready'};}catch{return {provider,name,status:'unavailable'};}}));}
 let codexUsageCache=null,codexUsageCheckedAt=0;
@@ -800,6 +828,26 @@ async function listAvailableModels(){
     child.on('error',e=>{clearTimeout(timer);reject(Error(`Modelos de Pi: ${e.message}`));});
     child.on('close',code=>{clearTimeout(timer);if(code!==0)return reject(Error(error.trim()||'Pi no pudo listar sus modelos'));const models=output.replace(/\x1b\[[0-9;]*m/g,'').split(/\r?\n/).map(line=>line.trim().split(/\s+/)).filter(parts=>parts.length>=2&&parts[0]!=='provider'&&/^[\w.-]+$/.test(parts[0])&&/^[\w./:-]+$/.test(parts[1])).map(([provider,id])=>({provider,id,label:`${provider}/${id}`}));resolve(models);});
   });
+}
+async function chatModelSettings(chatId){
+  const chat=chatById(String(chatId||''));if(!chat)throw Error('No se encontró el chat.');
+  const client=await ensurePi(chat,null),[available,thinking,state]=await Promise.all([command(client,'get_available_models'),command(client,'get_available_thinking_levels'),command(client,'get_state')]);
+  const models=(available?.models||[]).map(model=>({provider:model.provider,id:model.id,label:model.name?`${model.name} · ${model.provider}/${model.id}`:`${model.provider}/${model.id}`}));
+  return {model:client.model,thinkingLevel:state?.thinkingLevel||client.thinkingLevel||'off',levels:Array.isArray(thinking?.levels)?thinking.levels:['off'],models};
+}
+async function setChatModel(chatId,modelRef){
+  const chat=chatById(String(chatId||''));if(!chat)throw Error('No se encontró el chat.');
+  const client=await ensurePi(chat,null);if(client.busy)throw Error('Espera a que termine el agente antes de cambiar el modelo.');
+  const split=String(modelRef||'').indexOf('/');if(split<1)throw Error('Modelo de Pi no válido.');
+  const provider=String(modelRef).slice(0,split),modelId=String(modelRef).slice(split+1),result=await command(client,'set_model',{provider,modelId});
+  client.model=`${provider}/${modelId}`;client.contextWindow=Number(result?.contextWindow??result?.model?.contextWindow)||client.contextWindow;chat.modelPreference=client.model;
+  const state=await command(client,'get_state');client.thinkingLevel=state?.thinkingLevel||client.thinkingLevel;chat.thinkingLevel=client.thinkingLevel;persist();notify();return chatModelSettings(chat.id);
+}
+async function setChatThinkingLevel(chatId,level){
+  const chat=chatById(String(chatId||''));if(!chat)throw Error('No se encontró el chat.');
+  const client=await ensurePi(chat,null);if(client.busy)throw Error('Espera a que termine el agente antes de cambiar el nivel de thinking.');
+  const available=await command(client,'get_available_thinking_levels');if(!Array.isArray(available?.levels)||!available.levels.includes(level))throw Error('Este nivel de thinking no está disponible para el modelo seleccionado.');
+  await command(client,'set_thinking_level',{level});client.thinkingLevel=level;chat.thinkingLevel=level;persist();notify();return chatModelSettings(chat.id);
 }
 function runExternal(command,args,timeout=30000){
   return new Promise((resolve,reject)=>{
@@ -913,6 +961,18 @@ function createWindow(){
   win.webContents.once?.('did-finish-load',checkForAppUpdate);
   if(!app.isPackaged)win.loadURL('http://127.0.0.1:5173');else win.loadFile(path.join(__dirname,'../dist/index.html'));
 }
+async function readViewerImage(source){
+  const value=String(source||'').trim();if(!value||value.length>40_000_000)throw Error('La imagen está vacía o supera el límite permitido.');
+  const data=value.match(/^data:(image\/[a-z0-9.+-]+)(;base64)?,([\s\S]*)$/i);
+  if(data){const mime=data[1].toLowerCase(),bytes=data[2]?Buffer.from(data[3],'base64'):Buffer.from(decodeURIComponent(data[3]));if(!mime.startsWith('image/')||!bytes.length||bytes.length>25_000_000)throw Error('La imagen supera el límite de 25 MB o tiene un formato no válido.');return {bytes,mime};}
+  let url;try{url=new URL(value);}catch{throw Error('La dirección de la imagen no es válida.');}
+  if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw Error('Solo se pueden guardar imágenes HTTP o HTTPS.');
+  const response=await fetch(url,{signal:AbortSignal.timeout(20000),headers:{accept:'image/*'}}),mime=(response.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();
+  if(!response.ok||!mime.startsWith('image/')){await response.body?.cancel().catch(()=>{});throw Error('No se pudo descargar la imagen.');}
+  const length=Number(response.headers.get('content-length')||0);if(length>25_000_000){await response.body?.cancel().catch(()=>{});throw Error('La imagen supera el límite de 25 MB.');}
+  const bytes=Buffer.from(await response.arrayBuffer());if(!bytes.length||bytes.length>25_000_000)throw Error('La imagen supera el límite de 25 MB.');return {bytes,mime};
+}
+function imageExtension(mime){return ({'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif','image/avif':'avif','image/bmp':'bmp','image/svg+xml':'svg'})[mime]||'png';}
 app.whenReady().then(()=>{
   loadData();
   ipcMain.handle('talk:command',async (event,action,data)=>{
@@ -922,7 +982,10 @@ app.whenReady().then(()=>{
       case 'window:close':{const target=BrowserWindow.fromWebContents(event.sender)||win;if(target!==win){target?.close();return;}return requestWindowClose();}
       case 'window:cancel-close':closePromptOpen=false;return;
       case 'window:confirm-close':allowClose=true;closePromptOpen=false;win?.close();return;
-      case 'status':return status();
+      case 'status':await flushPersist();return status();
+      case 'discoveryFeed':return fetchDiscoveryItems(data||{});
+      case 'discoveryTranslate':return translateDiscoveryItems(Array.isArray(data?.items)?data.items:[],data?.language);
+      case 'discoveryWeeklyStats':return discoveryWeeklyStats();
       case 'setUnreadCount':return setNotificationBadge(data?.count);
       case 'appUpdateStatus':return appUpdate;
       case 'downloadAppUpdate':{
@@ -934,7 +997,7 @@ app.whenReady().then(()=>{
       case 'quitForAppUpdate':allowClose=true;app.quit();return true;
       case 'exportDataBackup':return exportDataBackup();
       case 'importDataBackup':return importDataBackup();
-      case 'history':{const group=groupById(data?.id);if(group)return group.messages;const chat=chatById(data?.id);if(!chat)throw Error('Chat no encontrado');if(chat.legacy&&!chat.messages.length&&chat.project)await ensurePi(chat);return chat.messages;}
+      case 'history':{const group=groupById(data?.id);if(group){await flushPersist();return group.messages;}const chat=chatById(data?.id);if(!chat)throw Error('Chat no encontrado');if(chat.legacy&&!chat.messages.length&&chat.project)await ensurePi(chat);await flushPersist();return chat.messages;}
       case 'createChat':return createChat();
       case 'chooseAgentAvatar':return chooseAgentAvatar(data?.chatId);
       case 'createGroup':{if(connected||dialing)throw Error('Cuelga la llamada antes de crear un grupo');createGroup(data?.memberIds,data?.name);return status();}
@@ -948,7 +1011,7 @@ app.whenReady().then(()=>{
       case 'setAgentRole':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');const role=String(data?.role||'').trim();if(role.length>300)throw Error('El rol no puede superar 300 caracteres');if([...clients.values()].some(client=>client.chat.id===chat.id&&client.busy)||participantIds.includes(chat.id)||[...starting.keys()].some(key=>key===chat.id||key.endsWith(`:${chat.id}`)))throw Error('Espera a que el agente termine y salga de la llamada para cambiar su rol');for(const [key,client] of clients)if(client.chat.id===chat.id){clients.delete(key);client.child.kill();}chat.role=role;persist();notify();return status();}
       case 'openProjectFolder':{const chat=chatById(data?.id);if(!chat?.project)throw Error('Este chat no tiene una carpeta de proyecto');if(!fs.existsSync(chat.project)||!fs.statSync(chat.project).isDirectory())throw Error('La carpeta del proyecto ya no existe');const error=await shell.openPath(chat.project);if(error)throw Error(error);return true;}
       case 'projectFilesList':{const root=projectDirectory(data?.id),dir=projectFilePath(root,data?.path||'');if(!fs.statSync(dir).isDirectory())throw Error('La ruta no es una carpeta');return fs.readdirSync(dir,{withFileTypes:true}).filter(entry=>entry.name!=='.git'&&entry.name!=='node_modules').map(entry=>({name:entry.name,path:path.relative(root,path.join(dir,entry.name)).split(path.sep).join('/'),directory:entry.isDirectory(),size:entry.isFile()?fs.statSync(path.join(dir,entry.name)).size:0})).sort((a,b)=>Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name,undefined,{sensitivity:'base'}));}
-      case 'projectFileRead':{const root=projectDirectory(data?.id),file=projectFilePath(root,data?.path);const stat=fs.statSync(file);if(!stat.isFile()||stat.size>2_000_000)throw Error('El archivo no existe o supera el límite de 2 MB');return fs.readFileSync(file,'utf8');}
+      case 'projectFileRead':{const root=projectDirectory(data?.id),file=projectFilePath(root,data?.path);const stat=fs.statSync(file);if(!stat.isFile()||stat.size>2_000_000)throw Error('El archivo no existe o supera el límite de 2 MB');const bytes=fs.readFileSync(file),binaryExtensions=new Set(['.zip','.7z','.rar','.gz','.bz2','.xz','.tar','.pdf','.exe','.dll','.bin','.dat','.class','.jar','.wasm','.mp3','.mp4','.mov','.woff','.woff2','.ttf','.otf']);if(binaryExtensions.has(path.extname(file).toLowerCase())||bytes.includes(0))throw Error('UNSUPPORTED_FILE_TYPE');try{return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{throw Error('UNSUPPORTED_FILE_TYPE');}}
       case 'projectImageRead':{const root=projectDirectory(data?.id),file=projectFilePath(root,data?.path),mime=({'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp','.bmp':'image/bmp','.avif':'image/avif'}[path.extname(file).toLowerCase()]);if(!mime)throw Error('Formato de imagen no compatible');const stat=fs.statSync(file);if(!stat.isFile()||stat.size>20_000_000)throw Error('La imagen supera el límite de 20 MB');return `data:${mime};base64,${fs.readFileSync(file).toString('base64')}`;}
       case 'projectFileWrite':{const root=projectDirectory(data?.id),file=projectFilePath(root,data?.path);if(fs.existsSync(file)&&!fs.statSync(file).isFile())throw Error('La ruta no es un archivo');const content=String(data?.content??'');if(Buffer.byteLength(content,'utf8')>2_000_000)throw Error('El archivo supera el límite de 2 MB');fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,content,'utf8');return true;}
       case 'projectFileImport':{const root=projectDirectory(data?.id),dir=projectFilePath(root,data?.path||''),files=Array.isArray(data?.files)?data.files:[];if(!fs.statSync(dir).isDirectory())throw Error('El destino no es una carpeta');if(files.length>30)throw Error('Puedes importar hasta 30 archivos a la vez');for(const item of files){const name=path.basename(String(item?.name||''));if(!name||name==='.'||name==='..')throw Error('Nombre de archivo no válido');const target=projectFilePath(root,path.relative(root,path.join(dir,name)));const bytes=Buffer.from(String(item?.data||''),'base64');if(bytes.length>20_000_000)throw Error(`${name} supera el límite de 20 MB`);fs.writeFileSync(target,bytes);}return true;}
@@ -970,6 +1033,9 @@ app.whenReady().then(()=>{
       case 'gitDiff':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)throw Error('Este agente todavía no tiene una carpeta de proyecto.');return readGitDiff(chat.project,String(data?.path||''));}
       case 'gitGenerateCommitMessage':{const chat=chatById(data?.id);if(!chat)throw Error('Chat no encontrado');if(!chat.project)throw Error('Este chat todavía no tiene una carpeta de proyecto.');return generateGitCommitMessage(chat);}
       case 'copyText':clipboard.writeText(String(data?.text??''));return true;
+      case 'copyImage':{const {bytes}=await readViewerImage(data?.src);const image=nativeImage.createFromBuffer(bytes);if(image.isEmpty())throw Error('No se pudo leer la imagen para copiarla.');clipboard.writeImage(image);return true;}
+      case 'saveImage':{const {bytes,mime}=await readViewerImage(data?.src),extension=imageExtension(mime),base=String(data?.name||'imagen').replace(/[<>:"/\\|?*\x00-\x1f]/g,'-').trim().slice(0,100)||'imagen';const result=await dialog.showSaveDialog(win,{title:'Guardar imagen',defaultPath:`${base}.${extension}`,filters:[{name:'Imagen',extensions:[extension]}]});if(result.canceled||!result.filePath)return false;await fs.promises.writeFile(result.filePath,bytes);return true;}
+      case 'openExternalUrl':{const value=String(data?.url||'').trim();let target;try{target=new URL(value);}catch{throw Error('El enlace no es válido');}if(!['http:','https:'].includes(target.protocol)||target.username||target.password)throw Error('Solo se admiten enlaces HTTP o HTTPS');await shell.openExternal(target.href);return true;}
       case 'openMessageLink':{const value=String(data?.url||'').trim();let target;try{target=new URL(value);}catch{target=null;}if(target&&['http:','https:'].includes(target.protocol)&&!target.username&&!target.password){const response=await fetch(target,{signal:AbortSignal.timeout(20000),headers:{accept:'image/*,*/*;q=0.8'}}),mime=(response.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();if(!response.ok||!mime.startsWith('image/')){await response.body?.cancel().catch(()=>{});await shell.openExternal(target.href);return {type:'external'};}const length=Number(response.headers.get('content-length')||0);if(length>12_000_000){await response.body?.cancel().catch(()=>{});await shell.openExternal(target.href);return {type:'external'};}const bytes=Buffer.from(await response.arrayBuffer());if(bytes.length>12_000_000){await shell.openExternal(target.href);return {type:'external'};}return {type:'image',src:`data:${mime};base64,${bytes.toString('base64')}`,path:target.href};}if(target)throw Error('Solo se admiten enlaces HTTP o HTTPS');let localPath;try{localPath=path.isAbsolute(value)?value:path.resolve(chatById(selectedId)?.project||process.cwd(),decodeURIComponent(value.split(/[?#]/)[0]));}catch{throw Error('La ruta de imagen no es válida');}const extension=path.extname(localPath).toLowerCase(),mime=({'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif','.avif':'image/avif'}[extension]);if(!mime)throw Error('El enlace no apunta a una imagen compatible');const stat=fs.statSync(localPath);if(!stat.isFile()||stat.size>12_000_000)throw Error('No se pudo abrir la imagen (archivo inexistente o demasiado grande)');const bytes=fs.readFileSync(localPath);return {type:'image',src:`data:${mime};base64,${bytes.toString('base64')}`,path:localPath};}
       case 'openImageLocation':{const value=String(data?.path||'').trim();if(!value||value.length>4096)throw Error('Ruta de imagen no válida');if(/^https?:\/\//i.test(value)){await shell.openExternal(value);return true;}let localPath;if(path.isAbsolute(value))localPath=value;else if(value.startsWith('file://'))localPath=fileURLToPath(value);else throw Error('Solo se pueden abrir rutas locales o enlaces HTTP/HTTPS');if(!fs.existsSync(localPath))throw Error('La ruta de la imagen ya no existe');shell.showItemInFolder(localPath);return true;}
       case 'prepareProjectAssignment':{
@@ -1008,7 +1074,7 @@ app.whenReady().then(()=>{
       case 'removeParticipant':removeParticipant(data?.id);return status();
       case 'focusParticipant':if(!participantIds.includes(data?.id))throw Error('Este agente no está en la llamada');focusedId=data.id;notify();return status();
       case 'toggleDeaf':if(!connected||!participantIds.includes(data?.id))throw Error('Este agente no está en la llamada');deafenedIds=deafenedIds.includes(data.id)?deafenedIds.filter(id=>id!==data.id):[...deafenedIds,data.id];notify();return status();
-      case 'startLiveDictation':return startLiveDictation(data?.chatId);
+      case 'startLiveDictation':return startLiveDictation(data?.chatId,data?.language);
       case 'stopLiveDictation':return stopLiveDictation(data?.chatId);
       case 'inputs':return listInputs();
       case 'inputDevice':{
@@ -1018,6 +1084,9 @@ app.whenReady().then(()=>{
       case 'voiceEngine':if(data?.engine!=='edge'&&data?.engine!=='google')throw Error('Motor de voz no válido');voiceEngine=data.engine;persist();notify();return status();
       case 'whisperModel':{const model=data?.model;if(!['tiny','base','small','medium','large-v3'].includes(model))throw Error('Modelo Whisper no válido');whisperModel=model;persist();notify();return status();}
       case 'availableModels':return listAvailableModels();
+      case 'chatModelSettings':return chatModelSettings(data?.chatId);
+      case 'setChatModel':return setChatModel(data?.chatId,data?.model);
+      case 'setChatThinkingLevel':return setChatThinkingLevel(data?.chatId,data?.level);
       case 'providerAuthStatus':return providerAuthStatus();
       case 'codexPlanLimits':return codexPlanLimits();
       case 'whisperRuntimeStatus':return whisperRuntimeStatus();
@@ -1043,5 +1112,8 @@ app.whenReady().then(()=>{
   });
   createWindow();app.on('activate',()=>{if(!BrowserWindow.getAllWindows().length)createWindow();});
 });
-app.on('before-quit',()=>{endCall();if(dictationWorker){dictationWorker.stdin.end();dictationWorker.kill();dictationWorker=null;}for(const client of clients.values()){client.child.stdin.end();client.child.kill();}});
+let shutdownPrepared=false,shutdownReady=false;
+app.on('before-quit',event=>{
+  if(!shutdownReady){event?.preventDefault?.();if(!shutdownPrepared){shutdownPrepared=true;endCall();if(dictationWorker){dictationWorker.stdin.end();dictationWorker.kill();dictationWorker=null;}for(const client of clients.values()){client.child.stdin.end();client.child.kill();}}void flushPersist().finally(()=>{shutdownReady=true;app.quit();});return;}
+});
 app.on('window-all-closed',()=>{if(process.platform!=='darwin')app.quit();});
