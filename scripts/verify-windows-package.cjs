@@ -20,7 +20,7 @@ module.exports = async function verifyWindowsPackage(context) {
     requireFile(path.join(unpacked, 'whisper', file), `archivo de voz ${file}`);
   }
 
-  const imports = spawnSync(python, ['-c', 'import numpy, sounddevice, soundfile, moonshine_voice, gtts, edge_tts; from pycaw.pycaw import AudioUtilities'], { encoding: 'utf8', windowsHide: true });
+  const imports = spawnSync(python, ['-c', 'import numpy, sounddevice, soundfile, moonshine_voice, gtts, edge_tts, kokoro; from pycaw.pycaw import AudioUtilities'], { encoding: 'utf8', windowsHide: true });
   if (imports.error || imports.status !== 0) {
     throw new Error(`Falló la prueba de dependencias de voz en el runtime empaquetado: ${imports.stderr || imports.error || imports.status}`);
   }

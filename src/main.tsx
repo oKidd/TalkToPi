@@ -24,6 +24,20 @@ import './files-workspace.css';
 import './project-section-collapse.css';
 import './native-tooltip.css';
 import './discovery-dashboard.css';
+import './grain.css';
+import './custom-css-settings.css';
+import './accessibility.css';
+
+let windowMotionToken=0;
+window.talk.on('window-animation',(event:{state:'open'|'restore'|'minimize'|'close'})=>{
+  const root=document.documentElement,token=++windowMotionToken;
+  window.clearTimeout((window as any).__talkWindowMotionTimer);
+  root.classList.remove('window-entering','window-minimizing','window-closing');
+  if(event.state==='minimize'){root.classList.add('window-minimizing');return;}
+  if(event.state==='close'){root.classList.add('window-closing');return;}
+  root.classList.add('window-entering');
+  (window as any).__talkWindowMotionTimer=window.setTimeout(()=>{if(token===windowMotionToken)root.classList.remove('window-entering');},420);
+});
 
 class AppErrorBoundary extends React.Component<{children:React.ReactNode},{error:Error|null;recoveryError:string}> {
   state:{error:Error|null;recoveryError:string}={error:null,recoveryError:''};

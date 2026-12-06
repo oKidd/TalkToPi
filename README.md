@@ -93,6 +93,12 @@ La transcripción de llamadas se procesa localmente con Moonshine Voice y el idi
 
 En **Dispositivos de audio** puedes elegir micrófono y salida; la salida se usa tanto para sonidos como para voces.
 
+### Memoria y procesos
+
+Los procesos Pi inactivos se cierran tras 2 minutos (sin interrumpir agentes ocupados, llamadas, solicitudes pendientes ni aprobaciones). El worker local de Kokoro se descarga tras 30 segundos sin solicitudes; Moonshine se detiene al terminar la llamada o el dictado. Al salir, TalkToPi espera el cierre de sus procesos hijos y fuerza la terminación de los que no respondan, incluidos los árboles de procesos de servidores de proyecto. Los servidores siguen activos mientras la app está abierta, hasta detenerlos o salir.
+
+Los tiempos se pueden ajustar al iniciar la app con `TALKTOPI_PI_IDLE_TIMEOUT_MS` y `TALKTOPI_TTS_IDLE_TIMEOUT_MS` (milisegundos; valores admitidos desde 10 segundos hasta 30 minutos). En Windows el panel intenta sumar el *working set* de Electron y de los procesos hijos registrados, siguiendo sus PID y árboles de procesos; la muestra se actualiza como máximo cada 15 segundos y excluye el propio escáner. Si la consulta no está disponible o no puede verificar los PID principales, muestra solo la RAM de Electron y lo indica. No impone un límite global que pueda interrumpir trabajo activo. Puedes desactivar la consulta con `TALKTOPI_DISABLE_PROCESS_TREE_SCAN=1`.
+
 ### Voces y síntesis
 
 Cada chat conserva el nombre, la voz española y el pitch asignados al crearlo. Se distribuyen primero las **8 voces Edge Neural** distintas; después se reutilizan con variaciones suaves de tono (**0,96×, 0,98×, 1×, 1,02× y 1,04×**). No se repiten entre chats nuevos ni la pareja voz+pitch ni la pareja acento+pitch; cuando se agotan las combinaciones, se muestra un aviso.

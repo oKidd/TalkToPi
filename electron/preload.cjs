@@ -1,5 +1,5 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
-const allowed = new Set(['status','message','history','speech','level','activity','diagnostic','project-log','agent-log','dictation','confirm-close','tool-approval','tool-approval-resolved','app-update','call-dock:update','call-dock:visibility']);
+const allowed = new Set(['status','message','history','assistant-stream','speech','level','activity','diagnostic','project-log','agent-log','dictation','confirm-close','tool-approval','tool-approval-resolved','app-update','call-dock:update','call-dock:visibility','call-dock:notification','call-dock:open-invite','call-dock:screenshot','call-dock:hover','call-dock:settings','call-dock:toggle-deafen','call-dock:leave','window-animation','themes-changed','interface-scale']);
 contextBridge.exposeInMainWorld('talk', {
   invoke: (action, data) => ipcRenderer.invoke('talk:command', action, data),
   getPathForFile: file => webUtils.getPathForFile(file),

@@ -1,4 +1,4 @@
-const { test } = require('node:test');
+const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -6,14 +6,16 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 const { PassThrough, Writable } = require('node:stream');
+const harnessClosers=new Set();after(async()=>{await Promise.all([...harnessClosers].map(close=>close().catch(()=>{})));harnessClosers.clear();});
 
-function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverModelReady=false,assignAllProjects=false,fetchType='text/html') {
-  let handler,activeWorker,copiedText='';const openedExternal=[];
+function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverModelReady=false,assignAllProjects=false,fetchType='text/html',environment={}) {
+  let handler,activeWorker,copiedText='',beforeQuit,quitCalls=0;const openedExternal=[];
   const commands=[],prompts=[],starts=[],speechEvents=[],projectChildren=[],windows=[];
   const ipcMain={handle:(name,callback)=>{if(name==='talk:command')handler=callback;}};
   const autoUpdater=new EventEmitter();Object.assign(autoUpdater,{checkForUpdates:async()=>{},downloadUpdate:async()=>{},quitAndInstall:()=>{}});
-  const app={getPath:()=>userData,getAppPath:()=>path.resolve(__dirname,'..'),isPackaged:false,whenReady:()=>Promise.resolve(),on:()=>{}};
-  class BrowserWindow extends EventEmitter {constructor(){super();this.destroyed=false;windows.push(this);this.webContents={send:(name,value)=>{if(name==='talk:speech'&&value.type==='play'){speechEvents.push(value);queueMicrotask(()=>handler({},'playbackComplete',{id:value.id,simultaneous:!!value.simultaneous}));}},once:()=>{}};}loadURL(){}loadFile(){}show(){}focus(){}close(){this.destroyed=true;this.emit('closed');}isDestroyed(){return this.destroyed;}}
+  let resolveTestQuit;const app={getPath:()=>userData,getAppPath:()=>path.resolve(__dirname,'..'),getAppMetrics:()=>[],isPackaged:false,whenReady:()=>Promise.resolve(),on:(name,callback)=>{if(name==='before-quit')beforeQuit=callback;return app;},quit:()=>{quitCalls++;resolveTestQuit?.();if(quitCalls>1)beforeQuit?.({preventDefault(){}});}};
+  const runtimeProcess=new Proxy(process,{get:(target,key)=>key==='env'?{...target.env,TALKTOPI_DISABLE_PROCESS_TREE_SCAN:'1',...environment}:Reflect.get(target,key,target)});
+  class BrowserWindow extends EventEmitter {constructor(){super();this.destroyed=false;windows.push(this);this.webContents={send:(name,value)=>{if(name==='talk:speech'&&value.type==='play'){speechEvents.push(value);queueMicrotask(()=>handler({},'playbackComplete',{id:value.id,simultaneous:!!value.simultaneous}));}},once:()=>{},setZoomFactor:()=>{}};}loadURL(){}loadFile(){}show(){}focus(){}close(){this.destroyed=true;this.emit('closed');}isDestroyed(){return this.destroyed;}}
   function spawn(_exe,args,options){
     commands.push(args);starts.push({args,cwd:options?.cwd,env:options?.env});
     const child=new EventEmitter();child.exitCode=null;child.killed=false;
@@ -50,8 +52,9 @@ function harness(userData,projectPaths=[],workerNeverReady=false,workerNeverMode
     return child;
   }
   const source=fs.readFileSync(path.join(__dirname,'../electron/main.cjs'),'utf8');
-  vm.runInNewContext(source,{require:name=>name==='electron'?{app,BrowserWindow,ipcMain,clipboard:{writeText:value=>{copiedText=value;}},shell:{openExternal:async url=>{openedExternal.push(url);}},dialog:{showOpenDialog:async()=>({canceled:false,filePaths:[projectPaths.shift()||process.cwd()]}),showMessageBox:async()=>({response:assignAllProjects?1:0})}}:name==='electron-updater'?{autoUpdater}:name==='node:child_process'?{spawn}:name==='./pi-runtime.cjs'?require('../electron/pi-runtime.cjs'):name==='./git-status.cjs'?require('../electron/git-status.cjs'):require(name),__dirname:path.join(__dirname,'../electron'),process,console,Buffer,URL,AbortSignal,fetch:async()=>({ok:true,headers:{get:name=>name==='content-type'?fetchType:null},body:{cancel:async()=>{}},arrayBuffer:async()=>Buffer.from('avatar bytes')}),setTimeout,clearTimeout,queueMicrotask});
-  return {ready:async()=>{for(let i=0;i<20&&!handler;i++)await new Promise(r=>setTimeout(r,0));assert.ok(handler);},invoke:async(action,data)=>{if(action==='chooseProject'){const assignment=await handler({},'chooseProject',data);return assignment?handler({},'assignProject',{...assignment,allAgents:assignAllProjects}):handler({},'status');}return handler({},action,data);},commands,prompts,starts,speechEvents,projectChildren,windows,get copiedText(){return copiedText;},openedExternal,say:text=>activeWorker.stdout.write(JSON.stringify({type:'transcript',text})+'\n')};
+  vm.runInNewContext(source,{require:name=>name==='electron'?{app,BrowserWindow,ipcMain,clipboard:{writeText:value=>{copiedText=value;}},shell:{openExternal:async url=>{openedExternal.push(url);}},dialog:{showOpenDialog:async()=>({canceled:false,filePaths:[projectPaths.shift()||process.cwd()]}),showMessageBox:async()=>({response:assignAllProjects?1:0})}}:name==='electron-updater'?{autoUpdater}:name==='node:child_process'?{spawn}:name==='./pi-runtime.cjs'?require('../electron/pi-runtime.cjs'):name==='./git-status.cjs'?require('../electron/git-status.cjs'):require(name),__dirname:path.join(__dirname,'../electron'),process:runtimeProcess,console,Buffer,URL,AbortSignal,fetch:async()=>({ok:true,headers:{get:name=>name==='content-type'?fetchType:null},body:{cancel:async()=>{}},arrayBuffer:async()=>Buffer.from('avatar bytes')}),setTimeout,clearTimeout,queueMicrotask});
+  const closeForTest=()=>new Promise(resolve=>{if(quitCalls||!beforeQuit)return resolve();resolveTestQuit=resolve;beforeQuit({preventDefault(){}});});harnessClosers.add(closeForTest);
+  return {ready:async()=>{for(let i=0;i<20&&!handler;i++)await new Promise(r=>setTimeout(r,0));assert.ok(handler);},triggerBeforeQuit:event=>beforeQuit?.(event),get quitCalls(){return quitCalls;},invoke:async(action,data)=>{if(action==='chooseProject'){const assignment=await handler({},'chooseProject',data);return assignment?handler({},'assignProject',{...assignment,allAgents:assignAllProjects}):handler({},'status');}return handler({},action,data);},commands,prompts,starts,speechEvents,projectChildren,windows,get copiedText(){return copiedText;},openedExternal,say:text=>activeWorker.stdout.write(JSON.stringify({type:'transcript',text})+'\n')};
 }
 
 test('chats aislados: ID de sesión y mensajes conservados al reiniciar, sin llamar',async()=>{
@@ -91,6 +94,40 @@ test('chats aislados: ID de sesión y mensajes conservados al reiniciar, sin lla
     assert.equal((await second.invoke('history',{id:initialChat.id}))[1].text,'Respuesta real de Pi');
     assert.equal(restored.chats[0].project,otherProject);
     assert.equal((await second.invoke('history',{id:another.id}))[0].text,'Otro chat');
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('Kokoro es el motor predeterminado y Edge/Google siguen seleccionables',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-tts-'));
+  try{
+    const app=harness(dir);await app.ready();
+    assert.equal((await app.invoke('status')).voiceEngine,'kokoro');
+    assert.equal((await app.invoke('voiceEngine',{engine:'edge'})).voiceEngine,'edge');
+    assert.equal((await app.invoke('voiceEngine',{engine:'google'})).voiceEngine,'google');
+    assert.equal((await app.invoke('voiceEngine',{engine:'kokoro'})).voiceEngine,'kokoro');
+    await new Promise(resolve=>setTimeout(resolve,90));
+    const restarted=harness(dir);await restarted.ready();
+    assert.equal((await restarted.invoke('status')).voiceEngine,'kokoro');
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('migra el ajuste guardado de Pocket TTS a Kokoro',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-pocket-migration-'));
+  try{fs.writeFileSync(path.join(dir,'chats.json'),JSON.stringify({chats:[],voiceEngine:'pocket'}));const app=harness(dir);await app.ready();assert.equal((await app.invoke('status')).voiceEngine,'kokoro');}finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('el inventario distingue procesos Pi, configura inactividad y cierra hijos al salir',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-processes-'));
+  try{
+    const project=path.join(dir,'project');fs.mkdirSync(project);fs.writeFileSync(path.join(project,'package.json'),JSON.stringify({scripts:{dev:'vite'}}));
+    const app=harness(dir,[project],false,false,false,'text/html',{TALKTOPI_PI_IDLE_TIMEOUT_MS:'30000',TALKTOPI_TTS_IDLE_TIMEOUT_MS:'45000'});await app.ready();
+    const initial=await app.invoke('resources');assert.deepEqual({...initial.processes},{pi:0,projects:0,moonshine:0,tts:0,auxiliary:0});assert.deepEqual({...initial.idleTimeouts},{pi:30000,tts:45000});assert.match(initial.memoryScope,/child-process RAM is not included/);
+    const chat=(await app.invoke('status')).chats[0];await app.invoke('chooseProject',{id:chat.id});
+    await app.invoke('prompt',{chatId:chat.id,text:'iniciar agente'});await new Promise(resolve=>setTimeout(resolve,30));
+    await app.invoke('join');await app.invoke('startProjectServer',{id:chat.id});
+    const running=await app.invoke('resources');assert.deepEqual({...running.processes},{pi:1,projects:1,moonshine:1,tts:1,auxiliary:0});assert.equal(running.children.filter(child=>child.kind==='pi').length,1);assert.ok(running.children.every(child=>child.pid===null||Number.isInteger(child.pid)));
+    let prevented=false;app.triggerBeforeQuit({preventDefault(){prevented=true;}});for(let i=0;i<100&&app.quitCalls===0;i++)await new Promise(resolve=>setTimeout(resolve,30));
+    assert.equal(prevented,true);assert.equal(app.quitCalls,1);assert.equal((await app.invoke('resources')).children.length,0);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -225,7 +262,7 @@ test('el destino de una llamada grupal no cambia al seleccionar otro chat durant
     await app.invoke('selectChat',{id:one.id});
     assert.equal((await app.invoke('status')).dialingTargetId,group.id);
     await joining;
-    assert.equal(app.starts.find(item=>item.args.some(arg=>String(arg).endsWith('worker.py')))?.env?.TALKTOPI_TRANSCRIPTION_LANGUAGE,'en');
+    assert.equal(app.starts.find(item=>item.args.some(arg=>path.basename(String(arg))==='worker.py'))?.env?.TALKTOPI_TRANSCRIPTION_LANGUAGE,'en');
     assert.equal((await app.invoke('status')).activeGroupId,group.id);
     await app.invoke('leave');
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
@@ -240,7 +277,7 @@ test('la llamada conecta sin esperar a Moonshine Voice ni a que el micrófono se
     const status=await app.invoke('join',{language:'fr'});
     assert.equal(status.connected,true);
     assert.match(status.error,/no admite francés; se usará español/i);
-    assert.equal(app.starts.find(item=>item.args.some(arg=>String(arg).endsWith('worker.py')))?.env?.TALKTOPI_TRANSCRIPTION_LANGUAGE,'es');
+    assert.equal(app.starts.find(item=>item.args.some(arg=>path.basename(String(arg))==='worker.py'))?.env?.TALKTOPI_TRANSCRIPTION_LANGUAGE,'es');
     assert.deepEqual(Array.from(status.participantIds),[chat.id]);
     assert.equal(status.workerReady,false);
     let callEvent=(await app.invoke('history',{id:chat.id})).find(message=>message.who==='call');

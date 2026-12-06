@@ -36,29 +36,29 @@
 .dm-details-profile {
   position: relative;
   flex: none;
-  min-height: 158px;
-  margin: 12px 11px 4px;
-  padding: 83px 13px 13px;
-  gap: 5px;
+  min-height: 120px;
+  margin: 10px 10px 0;
+  padding: 72px 11px 9px;
+  gap: 4px;
   overflow: hidden;
-  border: 1px solid #393142;
-  border-radius: 12px;
+  border: 0;
+  border-radius: 10px;
   background: linear-gradient(145deg, #211b2b, #1b1a21 68%);
 }
 .dm-details-profile::before {
   content: "";
   position: absolute;
   inset: 0 0 auto;
-  height: 65px;
+  height: 57px;
   background: radial-gradient(ellipse at 22% 0%, color-mix(in srgb, var(--avatar-color, #7956a5) 82%, white) 0%, color-mix(in srgb, var(--avatar-color, #7956a5) 65%, #241d30) 48%, #241d30 100%);
 }
 .dm-details-avatar {
   position: absolute;
   z-index: 1;
-  top: 15px;
-  left: 13px;
-  width: 58px;
-  height: 58px;
+  top: 10px;
+  left: 11px;
+  width: 50px;
+  height: 50px;
   border: 3px solid #211b2b;
   border-radius: 50%;
   background: linear-gradient(145deg, #73548e, #443255);
@@ -75,11 +75,16 @@
 .dm-details-profile .dm-details-group-name {
   display: flex;
   align-items: center;
+  width: 100%;
+  min-width: 0;
   gap: 7px;
+  white-space: nowrap;
 }
+.dm-details-profile .details-group-kind-label { flex: none; margin-left: 0; }
 .dm-details-profile .details-group-kind-label {
   font: 600 7px 'DM Sans', sans-serif;
   letter-spacing: .35px;
+  text-transform: uppercase;
 }
 .dm-details-profile span {
   position: relative;
@@ -90,6 +95,12 @@
   background: #24222b;
   color: #aaa4b2;
   font-size: 9px;
+}
+.dm-details-profile-meta {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 .dm-details-profile .dm-profile-kind {
   padding: 0;
@@ -114,25 +125,25 @@
 .dm-details-profile .dm-profile-status.working::before { background: #c59be7; }
 .dm-details-block {
   flex: none;
-  margin: 8px 11px 0;
-  padding: 12px 12px 3px;
+  margin: 10px 10px 0;
+  padding: 9px 9px 1px;
   overflow-wrap: anywhere;
-  border: 1px solid #2e2b35;
-  border-radius: 10px;
-  background: #1b1a21;
+  border: 0;
+  border-radius: 8px;
+  background: #1a1a21;
 }
 .dm-details-block small {
   display: block;
-  margin: 0 0 6px;
+  margin: 0 0 4px;
   color: #948b9e;
   font-size: 8px;
   letter-spacing: 1px;
 }
 .dm-details-block p {
-  margin: 0 0 12px;
+  margin: 0 0 8px;
   color: #ddd7e4;
   font-size: 10px;
-  line-height: 1.5;
+  line-height: 1.45;
 }
 .dm-details-block .dm-role-input {
   width: 100%;
@@ -191,11 +202,11 @@
 .dm-details-block .dm-project-change span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dm-agent-detail {
   display: grid;
-  gap: 7px;
-  margin: 0 0 9px;
-  padding: 9px;
-  border: 1px solid #34303b;
-  border-radius: 9px;
+  gap: 5px;
+  margin: 0 0 10px;
+  padding: 7px;
+  border: 0;
+  border-radius: 8px;
   background: linear-gradient(145deg, #24212a, #201f26);
 }
 .dm-agent-detail-head { display: flex; min-width: 0; align-items: center; gap: 7px; }
@@ -228,14 +239,19 @@
 .dm-agent-session {
   display: block;
   overflow: hidden;
-  padding-top: 5px;
-  border-top: 1px solid #302d36;
+  padding-top: 0;
+  border-top: 0;
   color: #888290;
   font: 8px ui-monospace, Consolas, monospace;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.dm-project-info>small:nth-of-type(2) { margin: 9px 0 8px; color: #aaa1b2; letter-spacing: .7px; }
+.dm-project-info > small { margin: 9px 0 6px; color: #aaa1b2; letter-spacing: .7px; }
+.dm-details-inline-row { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 24px; margin: 0 0 6px; }
+.dm-details-inline-row > small { flex: 0 0 56px; width: 56px; margin: 0; white-space: nowrap; }
+.dm-details-inline-row > p { min-width: 0; margin: 0; }
+.dm-details-inline-row .dm-project-badge { flex: 1 1 0; width: 0; min-width: 0; margin-left: auto; padding: 4px 7px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.dm-details-inline-row .dm-session-id { flex: 1; min-height: 24px; display: flex; align-items: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 @media (prefers-reduced-motion: no-preference) {
   .dm-details-profile, .dm-details-block { animation: ui-slide-in-up 200ms ease-out both; }

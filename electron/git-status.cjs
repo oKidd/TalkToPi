@@ -1,8 +1,12 @@
 const { execFile } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { promisify } = require('node:util');
-const run = promisify(execFile);
+const run=promisify(execFile);
+const gitChildTracker=new AsyncLocalStorage();
+function withGitChildTracker(tracker,action){return gitChildTracker.run(tracker,action);}
+function trackGitChild(child){try{gitChildTracker.getStore()?.(child,'git');}catch(error){console.warn('No se pudo registrar el proceso Git:',error);}}
 
 function gitRuntime(){
   if(process.env.TALKTOPI_GIT_PATH)return {command:process.env.TALKTOPI_GIT_PATH,env:process.env};
@@ -16,11 +20,8 @@ function gitRuntime(){
 }
 
 async function git(cwd, args, timeout = 8000) {
-  const runtime=gitRuntime();
-  const { stdout } = await run(runtime.command, ['-C', cwd, ...args], {
-    encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024, timeout, env:runtime.env,
-  });
-  return stdout;
+  const runtime=gitRuntime(),result=run(runtime.command,['-C',cwd,...args],{encoding:'utf8',windowsHide:true,maxBuffer:8*1024*1024,timeout,env:runtime.env});
+  trackGitChild(result.child);const {stdout}=await result;return stdout;
 }
 
 async function repositoryRoot(projectPath) {
@@ -222,4 +223,4 @@ async function readGitDiff(projectPath, filePath) {
   return { path: filePath, working, staged, untracked: change.kind === 'untracked' };
 }
 
-module.exports = { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary };
+module.exports = { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary, withGitChildTracker };
