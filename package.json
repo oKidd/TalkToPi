@@ -14,7 +14,8 @@
     "prepare:runtimes:win": "node scripts/prepare-windows-runtimes.cjs",
     "dist:win": "npm run build && npm run prepare:runtimes:win && electron-builder --win nsis",
     "publish:win": "npm run build && npm run prepare:runtimes:win && electron-builder --win nsis --publish always",
-    "test": "node --test tests/*.cjs"
+    "test": "node --test tests/*.cjs",
+    "bench:edge-tts": "node scripts/bench-edge-tts.cjs"
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "^1.7.0",

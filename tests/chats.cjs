@@ -97,6 +97,16 @@ test('chats aislados: ID de sesión y mensajes conservados al reiniciar, sin lla
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
+test('la acción de publicar en GitHub reconoce la ruta y valida el nombre antes de autenticar',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-github-publish-'));
+  try{
+    const project=path.join(dir,'project');fs.mkdirSync(project);
+    const app=harness(dir,[project]);await app.ready();
+    const chat=(await app.invoke('status')).chats[0];await app.invoke('chooseProject',{id:chat.id});
+    await assert.rejects(app.invoke('gitPublishGithub',{id:chat.id,name:'../invalid'}),/Nombre de repositorio no válido/);
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
 test('Kokoro es el motor predeterminado y Edge/Google siguen seleccionables',async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-tts-'));
   try{
@@ -226,6 +236,22 @@ test('asignar proyecto a todos detecta comando y permite iniciar y detener el se
     assert.ok(!(await app.invoke('status')).runningProjectIds.includes(second.id));
     const stoppedTerminal=await app.invoke('projectTerminalState',{id:second.id});assert.equal(stoppedTerminal.running,false);assert.ok(stoppedTerminal.logs.some(entry=>entry.text.includes('detención del proceso')));
     app.windows.at(-1).close();const cleared=await app.invoke('projectTerminalState',{id:second.id});assert.equal(cleared.logs.length,0);assert.equal(cleared.errorCount,0);assert.ok(!(await app.invoke('status')).projectTerminalIds.includes(second.id));
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('instalación de dependencias opcional antes de iniciar un proyecto',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-project-install-'));
+  try{
+    const project=path.join(dir,'app');fs.mkdirSync(project);fs.writeFileSync(path.join(project,'package.json'),JSON.stringify({scripts:{dev:'vite'}}));
+    const app=harness(dir,[project]);await app.ready();const chat=(await app.invoke('status')).chats[0];await app.invoke('chooseProject',{id:chat.id});
+    await app.invoke('setProjectInstallCommand',{id:chat.id,command:'npm ci'});await app.invoke('openProjectTerminal',{id:chat.id});
+    await app.invoke('startProjectServer',{id:chat.id,installDependencies:true});
+    assert.equal((await app.invoke('projectTerminalState',{id:chat.id})).phase,'installing');assert.equal(app.projectChildren.length,1);
+    app.projectChildren[0].exitCode=0;app.projectChildren[0].emit('close',0);
+    const running=await app.invoke('projectTerminalState',{id:chat.id});assert.equal(running.phase,'running');assert.equal(running.command,'npm run dev');assert.equal(app.projectChildren.length,2);
+    await app.invoke('stopProjectServer',{id:chat.id});
+    await app.invoke('startProjectServer',{id:chat.id,installDependencies:true});app.projectChildren[2].exitCode=1;app.projectChildren[2].emit('close',1);
+    const failed=await app.invoke('projectTerminalState',{id:chat.id});assert.equal(failed.running,false);assert.ok(failed.logs.some(entry=>entry.text.includes('no se inició el proyecto')));assert.equal(app.projectChildren.length,3);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 

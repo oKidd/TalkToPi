@@ -23,6 +23,11 @@ async function git(cwd, args, timeout = 8000) {
   const runtime=gitRuntime(),result=run(runtime.command,['-C',cwd,...args],{encoding:'utf8',windowsHide:true,maxBuffer:8*1024*1024,timeout,env:runtime.env});
   trackGitChild(result.child);const {stdout}=await result;return stdout;
 }
+async function gitManager(args,timeout=30000){const runtime=gitRuntime(),result=run(runtime.command,['credential-manager',...args],{encoding:'utf8',windowsHide:true,maxBuffer:1024*1024,timeout,env:runtime.env});trackGitChild(result.child);const {stdout}=await result;return stdout.trim();}
+async function githubAccounts(){try{return {available:true,accounts:(await gitManager(['github','list'])).split(/\r?\n/).map(value=>value.trim()).filter(Boolean)};}catch(error){return {available:false,accounts:[],error:String(error.stderr||error.message||'Git Credential Manager no está disponible').trim()};}}
+async function githubLogin(force=false){const args=['github','login','--browser'];if(force)args.push('--force');await gitManager(args,5*60*1000);return githubAccounts();}
+async function gitHubCredential(cwd){const runtime=gitRuntime(),task=run(runtime.command,['-C',cwd,'credential','fill'],{encoding:'utf8',windowsHide:true,maxBuffer:1024*1024,timeout:45000,env:{...runtime.env,GIT_TERMINAL_PROMPT:'0',GCM_INTERACTIVE:'never'}});trackGitChild(task.child);task.child.stdin.end('protocol=https\nhost=github.com\n\n');const {stdout}=await task,credentials=Object.fromEntries(stdout.trim().split(/\r?\n/).map(line=>{const separator=line.indexOf('=');return separator<0?[line,'']:[line.slice(0,separator),line.slice(separator+1)];}));if(!credentials.password)throw Error('No se encontró una sesión de GitHub. Conecta tu cuenta e inténtalo de nuevo.');return credentials.password;}
+async function githubRequest(token,endpoint,options={}){const response=await fetch(`https://api.github.com${endpoint}`,{...options,signal:AbortSignal.timeout(30000),headers:{accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','user-agent':'TalkToPi',authorization:`Bearer ${token}`,...options.headers}});let result={};try{result=await response.json();}catch{}if(!response.ok)throw Error(String(result.message||`GitHub respondió ${response.status}`).slice(0,300));return result;}
 
 async function repositoryRoot(projectPath) {
   try { return (await git(projectPath, ['rev-parse', '--show-toplevel'])).trim(); }
@@ -97,7 +102,7 @@ async function runGitAction(projectPath, action, payload = {}) {
   };
   switch (action) {
     case 'stage': validatePaths(); await git(root, ['add', '--', ...paths], 30000); break;
-    case 'stageAll': await git(root, ['add', '--all'], 30000); break;
+    case 'stageAll': await git(root, ['add', '--all', '--', '.', ':(exclude,icase)NUL'], 30000); break;
     case 'unstage':
       validatePaths();
       if (paths.some(file => !status.changes.find(change => change.path === file)?.staged)) throw new Error('Solo puedes quitar del stage archivos preparados.');
@@ -137,7 +142,7 @@ async function runGitAction(projectPath, action, payload = {}) {
       const message=String(payload.message||'').trim();
       if(!message||message.length>500)throw new Error('Escribe un mensaje de commit (máximo 500 caracteres).');
       if(!status.changes.length)throw new Error('No hay cambios para confirmar.');
-      await git(root,['add','--all'],30000);
+      await git(root,['add','--all','--','.',':(exclude,icase)NUL'],30000);
       await git(root,['commit','-m',message],60000);break;
     }
     case 'stash':
@@ -174,6 +179,32 @@ function splitDiffPatchesByPath(output){
     if(filePath)patches.set(filePath.replace(/\\/g,'/'),patch);
   }
   return patches;
+}
+
+function validateGitHubRepositoryName(value){const name=String(value||'').trim();if(!/^[A-Za-z0-9_.-]{1,100}$/.test(name)||name==='.'||name==='..')throw Error('Nombre de repositorio no válido (usa letras, números, puntos, guiones o guiones bajos).');return name;}
+async function publishGitHubRepository(projectPath,payload={}){
+  const name=validateGitHubRepositoryName(payload.name),isPrivate=payload.private!==false;
+  if(!fs.existsSync(projectPath)||!fs.statSync(projectPath).isDirectory())throw Error('La carpeta del proyecto ya no existe.');
+  let root=await repositoryRoot(projectPath),createdLocalRepository=!root;
+  const accounts=await githubAccounts();if(!accounts.available)throw Error('No se pudo comprobar GitHub. Verifica que Git Credential Manager esté disponible.');
+  if(!accounts.accounts.length)throw Error('Conecta primero tu cuenta de GitHub.');
+  const token=await gitHubCredential(projectPath),user=await githubRequest(token,'/user');
+  if(!root){await git(projectPath,['init','-b','main'],30000);root=await repositoryRoot(projectPath);if(!root)throw Error('Git no pudo inicializar el proyecto.');}
+  let status=await readGitStatus(root);
+  if(status.remotes.length)throw Error('Este repositorio ya tiene un remoto.');
+  if(!status.head){
+    const currentName=await git(root,['config','user.name']).catch(()=>''),currentEmail=await git(root,['config','user.email']).catch(()=>'');
+    if(!currentName.trim())await git(root,['config','user.name',String(user.name||user.login||'GitHub User').slice(0,200)],10000);
+    if(!currentEmail.trim()){const email=String(user.email||`${user.id}+${user.login}@users.noreply.github.com`).slice(0,254);await git(root,['config','user.email',email],10000);}
+    await git(root,['add','--all'],120000);
+    status=await readGitStatus(root);
+    if(status.changes.length)await git(root,['commit','-m','Initial commit'],120000);
+  }
+  const repository=await githubRequest(token,'/user/repos',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name,private:isPrivate,auto_init:false})});
+  await git(root,['remote','add','origin',repository.clone_url],30000);
+  status=await readGitStatus(root);
+  if(status.head){if(status.branch==='(HEAD separado)')throw Error(`El repositorio ${repository.html_url} ya fue creado, pero debes cambiar a una rama para publicarlo.`);await git(root,['push','--set-upstream','origin',status.branch],300000);status=await readGitStatus(root);}
+  return {...status,githubUrl:repository.html_url,uploaded:!!status.head,createdLocalRepository};
 }
 
 async function readGitChangeSummary(projectPath) {
@@ -223,4 +254,4 @@ async function readGitDiff(projectPath, filePath) {
   return { path: filePath, working, staged, untracked: change.kind === 'untracked' };
 }
 
-module.exports = { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary, withGitChildTracker };
+module.exports = { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary, publishGitHubRepository, validateGitHubRepositoryName, githubAccounts, githubLogin, withGitChildTracker };

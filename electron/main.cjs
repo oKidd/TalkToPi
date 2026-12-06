@@ -10,14 +10,15 @@ if(typeof zlib.createZstdDecompress!=='function'){
 }
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, createHash } = require('node:crypto');
 const { StringDecoder } = require('node:string_decoder');
 const { pathToFileURL, fileURLToPath } = require('node:url');
 const os = require('node:os');
 const { resolvePiInvocation } = require('./pi-runtime.cjs');
-const { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary, withGitChildTracker } = require('./git-status.cjs');
+const { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary, publishGitHubRepository, githubAccounts, githubLogin, withGitChildTracker } = require('./git-status.cjs');
 const { fetchDiscoveryItems, translateDiscoveryItems } = require('./discovery-feed.cjs');
-const { parseWindowsProcessRows, measureProcessTree } = require('./process-memory.cjs');
+const { parseWindowsProcessRows, findProjectProcessRoots, measureProcessTree } = require('./process-memory.cjs');
+const performance=globalThis.performance||{now:()=>Date.now()};
 
 let shutdownPrepared=false,shutdownReady=false;
 const managedChildren=new Map(),lateChildShutdowns=new Set();
@@ -43,23 +44,23 @@ let appUpdate={status:'idle',currentVersion:typeof app?.getVersion==='function'?
 let chats = [], groups = [], selectedId = '', activeGroupId = '', participantIds = [], focusedId = '', deafenedIds = [], inputDevice = null, inputDevices = [], notificationBadgeCount=0, toolUsage=[];
 let voiceEngine = 'kokoro', whisperModel = 'moonshine-small-es', modelPreference = '', activity = 'Listo', errorText = '', level = 0, generation = 0, speechId = 0, speechTimer, speechChatId = '';
 const clients = new Map(), starting = new Map(), groupPromptQueues = new Map(), privatePromptQueues = new Map(), pendingGroupMessages = new Map(), pendingApprovals = new Map(), projectServers = new Map(), projectTerminalLogs = new Map(), projectTerminalWindows = new Map(), projectTerminalErrorCounts = new Map(), projectTerminalDismissed = new Set(), agentActivityLogs = new Map(), agentTerminalWindows = new Map();
-async function scanWindowsProcessTree(roots){
+async function scanWindowsProcessTree(roots,projectPaths){
   return new Promise(resolve=>{
     let child,stdout='',settled=false,timer=null;const finish=value=>{if(settled)return;settled=true;if(timer)clearTimeout(timer);resolve(value);};
     const powershell=path.join(process.env.SystemRoot||process.env.WINDIR||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
-    try{child=spawnManaged(powershell,['-NoProfile','-NonInteractive','-Command',`$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,WorkingSetSize | ConvertTo-Json -Compress`],{windowsHide:true,stdio:['ignore','pipe','ignore']},'memory-scan');}catch{return finish(null);}
+    try{child=spawnManaged(powershell,['-NoProfile','-NonInteractive','-Command',`$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,WorkingSetSize,CommandLine | ConvertTo-Json -Compress`],{windowsHide:true,stdio:['ignore','pipe','ignore']},'memory-scan');}catch{return finish(null);}
     timer=setTimeout(()=>{try{child.kill();}catch{}finish(null);},5000);timer.unref?.();
-    child.stdout?.on('data',chunk=>{stdout+=String(chunk);if(stdout.length>4_000_000){try{child.kill();}catch{}finish(null);}});
+    child.stdout?.on('data',chunk=>{stdout+=String(chunk);if(stdout.length>12_000_000){try{child.kill();}catch{}finish(null);}});
     child.once('error',()=>finish(null));
-    child.once('close',code=>{if(code!==0)return finish(null);try{const rows=parseWindowsProcessRows(stdout);if(!rows.length)return finish(null);const measurement=measureProcessTree(rows,roots,child.pid?[child.pid]:[]);finish({measurement,sampledAt:Date.now()});}catch{finish(null);}});
+    child.once('close',code=>{if(code!==0)return finish(null);try{const rows=parseWindowsProcessRows(stdout);if(!rows.length)return finish(null);const projectRoots=findProjectProcessRoots(rows,projectPaths,roots),measurement=measureProcessTree(rows,[...roots,...projectRoots],child.pid?[child.pid]:[]);finish({measurement,sampledAt:Date.now()});}catch{finish(null);}});
   });
 }
-async function getWindowsProcessTreeMemory(roots){
+async function getWindowsProcessTreeMemory(roots,projectPaths){
   if(process.platform!=='win32'||process.env.TALKTOPI_DISABLE_PROCESS_TREE_SCAN==='1')return null;
   if(processTreeMemoryScan)return processTreeMemoryScan;
   if(Date.now()-processTreeMemoryLastAttemptAt<PROCESS_TREE_CACHE_MS)return processTreeMemoryCache;
   processTreeMemoryLastAttemptAt=Date.now();
-  processTreeMemoryScan=scanWindowsProcessTree(roots).then(result=>{processTreeMemoryCache=result;return result;}).catch(()=>null).finally(()=>{processTreeMemoryScan=null;});
+  processTreeMemoryScan=scanWindowsProcessTree(roots,projectPaths).then(result=>{processTreeMemoryCache=result;return result;}).catch(()=>null).finally(()=>{processTreeMemoryScan=null;});
   return processTreeMemoryScan;
 }
 async function resourceUsage(){
@@ -67,15 +68,17 @@ async function resourceUsage(){
   const tracked=[...managedChildren].filter(([child,info])=>childIsAlive(child)&&info.kind!=='memory-scan'),roots=new Map([[process.pid,'electron']]);
   for(const [child,{kind}] of tracked)if(Number.isInteger(child.pid)&&child.pid>0&&!roots.has(child.pid))roots.set(child.pid,kind);
   for(const metric of metrics){const pid=Number(metric.pid);if(Number.isInteger(pid)&&pid>0&&!roots.has(pid))roots.set(pid,'electron');}
-  const rootList=[...roots].map(([pid,kind])=>({pid,kind})),snapshot=await getWindowsProcessTreeMemory(rootList),tree=snapshot?.measurement,requiredPids=[process.pid,...tracked.map(([child])=>child.pid).filter(pid=>Number.isInteger(pid)&&pid>0)],complete=!!tree&&!requiredPids.some(pid=>tree.missingPids.includes(pid)),memory=complete?tree.totalMB*1024*1024:electronMemory,processByPid=new Map((tree?.processes||[]).map(item=>[item.pid,item]));
+  const rootList=[...roots].map(([pid,kind])=>({pid,kind})),projectPaths=[path.resolve(__dirname,'..'),...chats.map(chat=>chat.project).filter(Boolean)],snapshot=await getWindowsProcessTreeMemory(rootList,projectPaths),tree=snapshot?.measurement,requiredPids=[process.pid,...tracked.map(([child])=>child.pid).filter(pid=>Number.isInteger(pid)&&pid>0)],complete=!!tree&&!requiredPids.some(pid=>tree.missingPids.includes(pid)),memory=complete?tree.totalMB*1024*1024:electronMemory,processByPid=new Map((tree?.processes||[]).map(item=>[item.pid,item]));
   const children=tracked.map(([child,info])=>({pid:child.pid||null,kind:info.kind,uptimeSeconds:Math.floor((Date.now()-info.startedAt)/1000),memoryMB:child.pid?processByPid.get(child.pid)?.memoryMB??null:null})),count=kind=>children.filter(child=>child.kind===kind).length;
   const processes={pi:count('pi')+count('pi-utility'),projects:count('project'),moonshine:count('moonshine')+count('dictation'),tts:count('tts')+count('tts-oneshot'),auxiliary:children.filter(child=>!['pi','pi-utility','project','moonshine','dictation','tts','tts-oneshot'].includes(child.kind)).length};
-  return {cpuPercent,memoryMB:Math.round(memory/1024/1024),electronMemoryMB:Math.round((complete?tree.electronMemoryMB*1024*1024:electronMemory)/1024/1024),childMemoryMB:complete?tree.childMemoryMB:null,memoryTreeComplete:complete,memorySampleAgeSeconds:snapshot?Math.max(0,Math.floor((Date.now()-snapshot.sampledAt)/1000)):null,memoryBreakdownMB:complete?tree.byCategoryMB:null,memoryScope:complete?'Windows process-tree working set; sampled and cached for up to 15 seconds':'Electron processes only; child-process RAM is not included because process-tree measurement is unavailable',idleTimeouts:{pi:PI_IDLE_TIMEOUT,tts:TTS_IDLE_TIMEOUT},memoryPercent:total?Math.min(100,Math.round(memory/total*100)):0,processes,children,processDetails:complete?tree.processes:[]};
+  return {cpuPercent,memoryMB:Math.round(memory/1024/1024),electronMemoryMB:Math.round((complete?tree.electronMemoryMB*1024*1024:electronMemory)/1024/1024),childMemoryMB:complete?tree.childMemoryMB:null,memoryTreeComplete:complete,memorySampleAgeSeconds:snapshot?Math.max(0,Math.floor((Date.now()-snapshot.sampledAt)/1000)):null,memoryBreakdownMB:complete?tree.byCategoryMB:null,memoryScope:complete?'Working set de Electron, procesos hijos y procesos asociados a carpetas de proyecto; muestra cada 15 segundos':'Electron processes only; child-process RAM is not included because process-tree measurement is unavailable',idleTimeouts:{pi:PI_IDLE_TIMEOUT,tts:TTS_IDLE_TIMEOUT},memoryPercent:total?Math.min(100,Math.round(memory/total*100)):0,processes,children,processDetails:complete?tree.processes:[]};
 }
 const speechQueue = [];
-const simultaneousSpeechIds = new Map();
-let kokoroTtsChild=null,kokoroTtsRequestId=0,workerStopPromise=Promise.resolve(),dictationStopPromise=Promise.resolve();
-const kokoroTtsPending=new Map();
+const simultaneousSpeechIds = new Map(),edgeSpeechStartedAt=new Map();
+let kokoroTtsChild=null,kokoroTtsRequestId=0,edgeTtsChild=null,edgeTtsRequestId=0,workerStopPromise=Promise.resolve(),dictationStopPromise=Promise.resolve();
+const kokoroTtsPending=new Map(),edgeTtsPending=new Map(),edgeTtsMemoryCache=new Map();
+let edgeTtsMemoryBytes=0,edgeTtsActive=0;
+const edgeTtsWaiters=[];
 let kokoroTtsIdleTimer=null;
 const PI_IDLE_TIMEOUT=envTimeout('TALKTOPI_PI_IDLE_TIMEOUT_MS',2*60*1000),TTS_IDLE_TIMEOUT=envTimeout('TALKTOPI_TTS_IDLE_TIMEOUT_MS',30*1000);
 function clearPiIdleShutdown(client){if(client?.idleTimer){clearTimeout(client.idleTimer);client.idleTimer=null;}}
@@ -233,7 +236,7 @@ function loadData(){
     const data=JSON.parse(fs.readFileSync(dataFile(),'utf8'));
     if(!Array.isArray(data.chats))throw Error('Datos inválidos');
     chats=data.chats.filter(c=>typeof c.id==='string'&&typeof c.sessionId==='string'&&typeof c.project==='string'&&Array.isArray(c.messages));
-    for(const chat of chats){if(typeof chat.launchCommand!=='string')chat.launchCommand=detectProjectLaunchCommand(chat.project);if(!Number.isFinite(chat.createdAt)){const firstMessageTime=chat.messages.reduce((earliest,message)=>Number.isFinite(message?.time)?Math.min(earliest,message.time):earliest,Infinity);chat.createdAt=Number.isFinite(firstMessageTime)?firstMessageTime:null;}if(!Number.isInteger(chat.compactionCount)||chat.compactionCount<0)chat.compactionCount=0;}
+    for(const chat of chats){if(typeof chat.launchCommand!=='string')chat.launchCommand=detectProjectLaunchCommand(chat.project);if(typeof chat.installCommand!=='string')chat.installCommand='';if(!Number.isFinite(chat.createdAt)){const firstMessageTime=chat.messages.reduce((earliest,message)=>Number.isFinite(message?.time)?Math.min(earliest,message.time):earliest,Infinity);chat.createdAt=Number.isFinite(firstMessageTime)?firstMessageTime:null;}if(!Number.isInteger(chat.compactionCount)||chat.compactionCount<0)chat.compactionCount=0;}
     groups=(Array.isArray(data.groups)?data.groups:[]).filter(g=>typeof g.id==='string'&&Array.isArray(g.memberIds)&&Array.isArray(g.messages)&&g.sessionIds);
     toolUsage=(Array.isArray(data.toolUsage)?data.toolUsage:[]).filter(item=>typeof item?.name==='string'&&Number.isFinite(item.time)).slice(-5000);
     for(const group of groups){group.cursors ||= {};group.color ||= '#7056c8';}
@@ -275,7 +278,7 @@ if(autoUpdater){
   autoUpdater.on('update-downloaded',info=>{publishAppUpdate({status:'downloaded',version:info.version,percent:100,error:''});setTimeout(()=>{allowClose=true;autoUpdater.quitAndInstall(false,true);},1200);});
   autoUpdater.on('error',error=>publishAppUpdate({status:'error',error:String(error?.message||error)}));
 }
-function summaries(){return chats.map(c=>{const related=[...clients.values()].filter(item=>item.chat.id===c.id);const client=related.find(item=>item.busy)||clients.get(c.id);return {id:c.id,name:c.name,color:c.color||'#7254c8',role:c.role||'',project:c.project,launchCommand:c.launchCommand||'',sessionId:c.sessionId,voice:c.voice,accent:c.accent,pitch:c.pitch,createdAt:Number.isFinite(c.createdAt)?c.createdAt:null,compactionCount:Number.isInteger(c.compactionCount)?c.compactionCount:0,messageCount:c.messages.length,busy:related.some(item=>item.busy),connected:related.some(item=>item.child.exitCode===null&&!item.child.killed),activity:client?.activity||'',model:client?.model||c.modelPreference||'',thinkingLevel:client?.thinkingLevel||c.thinkingLevel||'off',contextPercent:client?.contextPercent??c.contextPercent??null,compacting:!!client?.compacting,lastMessage:c.messages.at(-1)?.text||'',lastMessageSender:c.messages.at(-1)?.who==='you'?'Tú':c.messages.at(-1)?.who==='call'?c.messages.at(-1)?.name||'Llamada':c.name};});}
+function summaries(){return chats.map(c=>{const related=[...clients.values()].filter(item=>item.chat.id===c.id);const client=related.find(item=>item.busy)||clients.get(c.id);return {id:c.id,name:c.name,color:c.color||'#7254c8',role:c.role||'',project:c.project,launchCommand:c.launchCommand||'',installCommand:c.installCommand||'',sessionId:c.sessionId,voice:c.voice,accent:c.accent,pitch:c.pitch,createdAt:Number.isFinite(c.createdAt)?c.createdAt:null,compactionCount:Number.isInteger(c.compactionCount)?c.compactionCount:0,messageCount:c.messages.length,busy:related.some(item=>item.busy),connected:related.some(item=>item.child.exitCode===null&&!item.child.killed),activity:client?.activity||'',model:client?.model||c.modelPreference||'',thinkingLevel:client?.thinkingLevel||c.thinkingLevel||'off',contextPercent:client?.contextPercent??c.contextPercent??null,compacting:!!client?.compacting,lastMessage:c.messages.at(-1)?.text||'',lastMessageSender:c.messages.at(-1)?.who==='you'?'Tú':c.messages.at(-1)?.who==='call'?c.messages.at(-1)?.name||'Llamada':c.name};});}
 function groupSummaries(){return groups.map(g=>{const busyMemberIds=[...new Set([...clients.values()].filter(client=>client.group?.id===g.id&&client.busy).map(client=>client.chat.id))];const last=g.messages.at(-1);const sender=last?.who==='you'?'Tú':chatById(last?.agentId)?.name||last?.name||'';return {id:g.id,name:g.name,icon:g.icon||'hash',color:g.color||'#7056c8',memberIds:g.memberIds,sessionIds:g.sessionIds,busyMemberIds,lastMessage:last?.text||'',lastMessageSender:sender,busy:busyMemberIds.length>0};});}
 function queuedPromptSummaries(){const items=[];for(const [key,queue] of privatePromptQueues){const client=clients.get(key);for(const item of queue)items.push({id:item.id,conversationId:client?.chat.id||key,agentName:client?.chat.name||'',text:item.text,imageCount:item.images?.length||0,fileCount:item.files?.length||0});}for(const [key,queue] of groupPromptQueues){const client=clients.get(key);for(const item of queue){const message=item.groupId&&groupById(item.groupId)?.messages.find(value=>value.id===item.messageId);const pending=pendingGroupMessages.get(item.messageId);items.push({id:item.messageId,conversationId:item.groupId,agentName:client?.chat.name||'',text:message?.text||pending?.text||'',imageCount:message?.images?.length||pending?.images?.length||item.images?.length||0,fileCount:message?.files?.length||pending?.files?.length||item.files?.length||0});}}return items;}
 function discoveryWeeklyStats(){const since=Date.now()-7*86400000,agentCounts=new Map(),projectCounts=new Map();let characters=0,userMessages=0;for(const chat of chats){let count=0;for(const message of chat.messages||[]){if(!Number.isFinite(message.time)||message.time<since)continue;characters+=String(message.text||'').length;if(message.who==='you'){userMessages++;count++;}}if(count){agentCounts.set(chat.id,{id:chat.id,name:chat.name,count});if(chat.project)projectCounts.set(chat.project,(projectCounts.get(chat.project)||0)+count);}}for(const group of groups)for(const message of group.messages||[])if(Number.isFinite(message.time)&&message.time>=since)characters+=String(message.text||'').length;const tools=new Map();for(const item of toolUsage)if(item.time>=since)tools.set(item.name,(tools.get(item.name)||0)+1);return {since,approxTokens:Math.ceil(characters/4),userMessages,topAgents:[...agentCounts.values()].sort((a,b)=>b.count-a.count).slice(0,3),topProjects:[...projectCounts].map(([project,count])=>({project,name:path.basename(project.replace(/[\\/]$/,''))||project,count})).sort((a,b)=>b.count-a.count).slice(0,5),topTools:[...tools].map(([name,count])=>({name,count})).sort((a,b)=>b.count-a.count).slice(0,5)};}
@@ -355,9 +358,9 @@ function setActivity(text){activity=text;notify();}
 function fail(message){errorText=String(message);send('diagnostic',errorText);notify();}
 function clearProjectTerminalHistory(chatId){projectTerminalLogs.delete(chatId);projectTerminalErrorCounts.delete(chatId);}
 function appendProjectTerminalLog(chatId,stream,text){
-  const value=String(text||'');if(!value)return;const logs=projectTerminalLogs.get(chatId)||[],clean=value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,''),entry={id:randomUUID(),time:Date.now(),stream,text:clean};appendBoundedLog(logs,entry,5000,1_000_000);projectTerminalLogs.set(chatId,logs);const isErrorLine=line=>!(/\b(?:0|no)\s+errors?\b/i.test(line))&&/\b(?:error|err!|failed|failure|exception|traceback|fatal|uncaught|rejected)\b/i.test(line),newErrors=stream==='system'?0:clean.split(/\r\n|\n|\r/).filter(isErrorLine).length,errorCount=(projectTerminalErrorCounts.get(chatId)||0)+newErrors;projectTerminalErrorCounts.set(chatId,errorCount);const terminal=projectTerminalWindows.get(chatId);if(terminal&&!terminal.isDestroyed())terminal.webContents.send('talk:project-log',{chatId,entry,running:projectServers.has(chatId),stopping:!!projectServers.get(chatId)?.stopping,errorCount});if(newErrors)notify();
+  const value=String(text||'');if(!value)return;const logs=projectTerminalLogs.get(chatId)||[],clean=value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,''),entry={id:randomUUID(),time:Date.now(),stream,text:clean};appendBoundedLog(logs,entry,5000,1_000_000);projectTerminalLogs.set(chatId,logs);const isErrorLine=line=>!(/\b(?:0|no)\s+errors?\b/i.test(line))&&/\b(?:error|err!|failed|failure|exception|traceback|fatal|uncaught|rejected)\b/i.test(line),newErrors=stream==='system'?0:clean.split(/\r\n|\n|\r/).filter(isErrorLine).length,errorCount=(projectTerminalErrorCounts.get(chatId)||0)+newErrors;projectTerminalErrorCounts.set(chatId,errorCount);const terminal=projectTerminalWindows.get(chatId);if(terminal&&!terminal.isDestroyed()){const server=projectServers.get(chatId);terminal.webContents.send('talk:project-log',{chatId,entry,running:!!server,stopping:!!server?.stopping,phase:server?.phase||'stopped',command:server?.command||chatById(chatId)?.launchCommand||'',errorCount});}if(newErrors)notify();
 }
-function projectTerminalState(chatId){const chat=chatById(chatId);if(!chat)throw Error('Agente no encontrado');const server=projectServers.get(chatId);return {chatId,name:path.basename(chat.project||'')||chat.name,project:chat.project,command:chat.launchCommand||'',running:!!server,stopping:!!server?.stopping,errorCount:projectTerminalErrorCounts.get(chatId)||0,logs:projectTerminalLogs.get(chatId)||[]};}
+function projectTerminalState(chatId){const chat=chatById(chatId);if(!chat)throw Error('Agente no encontrado');const server=projectServers.get(chatId);return {chatId,name:path.basename(chat.project||'')||chat.name,project:chat.project,command:server?.command||chat.launchCommand||'',installCommand:chat.installCommand||'',phase:server?.phase||'stopped',running:!!server,stopping:!!server?.stopping,errorCount:projectTerminalErrorCounts.get(chatId)||0,logs:projectTerminalLogs.get(chatId)||[]};}
 function projectFilePath(project,relative=''){
   const root=path.resolve(project),target=path.resolve(root,String(relative||''));
   if(target!==root&&!target.startsWith(root+path.sep))throw Error('La ruta debe permanecer dentro del proyecto');
@@ -408,19 +411,41 @@ async function openProjectWebsiteWhenReady(serverRecord,url){
   }
   serverRecord.websiteCheckStarted=false;
 }
-function startProjectServer(chatId){
-  const chat=chatById(chatId);if(!chat)throw Error('Agente no encontrado');
-  if(!chat.project||!fs.existsSync(chat.project))throw Error('Asigna una carpeta de proyecto antes de iniciarlo');
-  if(!String(chat.launchCommand||'').trim())throw Error('No conocemos el comando para iniciar este proyecto');
+function startProjectCommand(chatId,chat){
   if(projectServers.has(chatId))return status();
   const child=spawnManaged(chat.launchCommand,[],{cwd:chat.project,shell:true,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe']},'project');
-  const serverRecord={chatId,child,command:chat.launchCommand,stopping:false,errorCountAtStart:projectTerminalErrorCounts.get(chatId)||0,urlScanBuffer:'',websiteCheckStarted:false,websiteOpened:false};projectServers.set(chatId,serverRecord);
+  const serverRecord={chatId,child,command:chat.launchCommand,phase:'running',stopping:false,errorCountAtStart:projectTerminalErrorCounts.get(chatId)||0,urlScanBuffer:'',websiteCheckStarted:false,websiteOpened:false};projectServers.set(chatId,serverRecord);
   appendProjectTerminalLog(chatId,'system',`$ ${chat.launchCommand}\r\n`);appendProjectTerminalLog(chatId,'system',`Iniciando ${chat.name} en ${chat.project}\r\n`);
   child.stdout?.on('data',buffer=>{const text=String(buffer);appendProjectTerminalLog(chatId,'stdout',text);detectProjectWebsite(serverRecord,text);});
   child.stderr?.on('data',buffer=>{const text=String(buffer);appendProjectTerminalLog(chatId,'stderr',text);detectProjectWebsite(serverRecord,text);});
   child.on('error',error=>{if(projectServers.get(chatId)?.child===child)projectServers.delete(chatId);appendProjectTerminalLog(chatId,'stderr',`ERROR: No se pudo iniciar ${chat.name}: ${error.message}\r\n`);if(projectTerminalDismissed.has(chatId))clearProjectTerminalHistory(chatId);fail(`No se pudo iniciar ${chat.name}: ${error.message}`);});
   child.on('exit',(code,signal)=>{if(projectServers.get(chatId)?.child===child)projectServers.delete(chatId);if(code!==null&&code!==0&&(projectTerminalErrorCounts.get(chatId)||0)===serverRecord.errorCountAtStart)appendProjectTerminalLog(chatId,'stderr',`ERROR: El proceso terminó con código ${code}.\r\n`);appendProjectTerminalLog(chatId,'system',`\r\nProceso finalizado${code===null?'':` con código ${code}`}${signal?` · ${signal}`:''}.\r\n`);send('diagnostic',`Proyecto · ${chat.name}: proceso finalizado${code===null?'':` (${code})`}${signal?` · ${signal}`:''}`);if(projectTerminalDismissed.has(chatId))clearProjectTerminalHistory(chatId);notify();});
   send('diagnostic',`Proyecto · ${chat.name}: iniciando con «${chat.launchCommand}»`);notify();return status();
+}
+function startProjectDependencies(chatId,chat){
+  const command=String(chat.installCommand||'').trim();if(!command)throw Error('Configura un comando de instalación en Detalles antes de solicitarlo');
+  const child=spawnManaged(command,[],{cwd:chat.project,shell:true,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe']},'project');
+  const installRecord={chatId,child,command,phase:'installing',stopping:false,errorCountAtStart:projectTerminalErrorCounts.get(chatId)||0};projectServers.set(chatId,installRecord);
+  appendProjectTerminalLog(chatId,'system',`$ ${command}\r\n`);appendProjectTerminalLog(chatId,'system',`Instalando dependencias de ${chat.name} en ${chat.project}\r\n`);
+  child.stdout?.on('data',buffer=>appendProjectTerminalLog(chatId,'stdout',String(buffer)));
+  child.stderr?.on('data',buffer=>appendProjectTerminalLog(chatId,'stderr',String(buffer)));
+  child.once('error',error=>{installRecord.startError=error;appendProjectTerminalLog(chatId,'stderr',`ERROR: No se pudo ejecutar la instalación: ${error.message}\r\n`);});
+  child.once('close',(code,signal)=>{
+    if(projectServers.get(chatId)!==installRecord)return;
+    projectServers.delete(chatId);
+    if(installRecord.stopping){appendProjectTerminalLog(chatId,'system','\r\nInstalación detenida. No se inició el proyecto.\r\n');notify();return;}
+    if(installRecord.startError||code!==0){const reason=installRecord.startError?.message||`código ${code}${signal?` · ${signal}`:''}`;appendProjectTerminalLog(chatId,'stderr',`\r\nERROR: Falló la instalación (${reason}); no se inició el proyecto.\r\n`);send('diagnostic',`Proyecto · ${chat.name}: falló la instalación de dependencias`);if(projectTerminalDismissed.has(chatId))clearProjectTerminalHistory(chatId);notify();return;}
+    appendProjectTerminalLog(chatId,'system','\r\nDependencias instaladas. Iniciando el proyecto…\r\n');
+    try{startProjectCommand(chatId,chatById(chatId)||chat);}catch(error){const message=String(error?.message||error);appendProjectTerminalLog(chatId,'stderr',`ERROR: No se pudo iniciar el proyecto: ${message}\r\n`);fail(`No se pudo iniciar ${chat.name}: ${message}`);}
+  });
+  send('diagnostic',`Proyecto · ${chat.name}: instalando dependencias`);notify();return status();
+}
+function startProjectServer(chatId,options={}){
+  const chat=chatById(chatId);if(!chat)throw Error('Agente no encontrado');
+  if(!chat.project||!fs.existsSync(chat.project))throw Error('Asigna una carpeta de proyecto antes de iniciarlo');
+  if(!String(chat.launchCommand||'').trim())throw Error('No conocemos el comando para iniciar este proyecto');
+  if(projectServers.has(chatId))return status();
+  return options.installDependencies===true?startProjectDependencies(chatId,chat):startProjectCommand(chatId,chat);
 }
 function stopProjectServer(chatId){
   const server=projectServers.get(chatId);if(!server)throw Error('No hay un servidor iniciado para este agente');
@@ -576,9 +601,10 @@ function piRecord(client,r){
   if(r.type==='compaction_end'||r.type==='auto_compaction_end'){if(client.compacting){client.chat.compactionCount=(Number.isInteger(client.chat.compactionCount)?client.chat.compactionCount:0)+1;persist();}client.compacting=false;notify();}
   if(r.type==='auto_retry_start'){client.activity='Reintentando respuesta';notify();}
   if(r.type==='message_update'&&r.assistantMessageEvent?.type==='text_delta'&&typeof r.assistantMessageEvent.delta==='string'){
+    if(!client.firstTokenAt){client.firstTokenAt=performance.now();console.info('[LLM]',JSON.stringify({event:'first-token',chatId:client.chat.id,ttftMs:Math.round(client.firstTokenAt-(client.streamStartedAt||client.firstTokenAt))}));}
     client.lastStreamText=(client.lastStreamText||'')+r.assistantMessageEvent.delta;
     client.pendingStreamDelta=(client.pendingStreamDelta||'')+r.assistantMessageEvent.delta;
-    publishAssistantStream(client);
+    publishAssistantStream(client);enqueueStreamingSpeech(client,r.assistantMessageEvent.delta);
   }
   if(r.type==='message_end'&&r.message?.role==='assistant'){
     if(!client.activeTools?.size)client.activity='Pensando';
@@ -586,7 +612,7 @@ function piRecord(client,r){
     if(r.message.stopReason==='error'){client.turnError=r.message.errorMessage||'El proveedor devolvió un error';appendAgentActivityLog(client.chat.id,'error',`ERROR: ${client.turnError}\r\n`);}
     const text=(r.message.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('\n').trim();
     if(text)client.lastText=text;
-    if(text&&text!==client.lastStreamText){const delta=text.startsWith(client.lastStreamText||'')?text.slice((client.lastStreamText||'').length):'';client.lastStreamText=text;client.pendingStreamDelta=(client.pendingStreamDelta||'')+delta;publishAssistantStream(client,true);}
+    if(text&&text!==client.lastStreamText){const delta=text.startsWith(client.lastStreamText||'')?text.slice((client.lastStreamText||'').length):'';client.lastStreamText=text;client.pendingStreamDelta=(client.pendingStreamDelta||'')+delta;publishAssistantStream(client,true);if(delta)enqueueStreamingSpeech(client,delta);}
   }
   if(r.type==='agent_settled'&&client.busy){
     if(client.launchCommandDetection){clearAssistantStream(client);const detection=client.launchCommandDetection;client.busy=false;appendAgentActivityLog(client.chat.id,'system',`── Turno finalizado${r.aborted?' · interrumpido':''} ──\r\n`);client.activePromptMessageId='';client.activeTools?.clear();client.launchCommandDetection=null;detection.resolve(r.aborted?'':client.lastText);client.lastText='';return;}
@@ -595,7 +621,7 @@ function piRecord(client,r){
     else if(!r.aborted&&client.lastText){
       if(client.group)appendGroupMessage(client.group,'pi',client.lastText,client.chat);
       else appendMessage(client.chat,'pi',client.lastText);
-      if(connected&&participantIds.includes(client.chat.id))enqueueSpeech(client.chat,client.lastText);
+      if(connected&&participantIds.includes(client.chat.id)){if(voiceEngine==='edge'&&(client.speechSegmentsQueued||client.speechPending))enqueueStreamingSpeech(client,'',true);else enqueueSpeech(client.chat,client.lastText);}
     }
     clearAssistantStream(client);
     client.lastText='';client.turnError='';client.activeTools?.clear();client.activity='Listo';notify();resumeMic();
@@ -616,7 +642,7 @@ async function ensurePi(chat,group){
     if(group||!chat.legacy)args.push('--session-dir',path.join(app.getPath('userData'),'sessions'));
     const invocation=piInvocation(args);
     const child=spawnManaged(invocation.command,invocation.args,{cwd:chat.project,env:invocation.env,windowsHide:true,stdio:['pipe','pipe','pipe']},'pi');
-    const client={key,chat,group,child,pending:new Map(),model:'',thinkingLevel:'off',contextWindow:0,contextPercent:chat.contextPercent??null,compacting:false,activity:'Conectando con Pi',busy:false,lastText:'',turnError:''};
+    const client={key,chat,group,child,pending:new Map(),model:'',thinkingLevel:'off',contextWindow:0,contextPercent:chat.contextPercent??null,compacting:false,activity:'Conectando con Pi',busy:false,lastText:'',turnError:'',speechPending:'',speechSegmentsQueued:0,firstTokenAt:0};
     clients.set(key,client);notify();
     let startupError;
     child.on('error',e=>{startupError=e;for(const p of client.pending.values()){clearTimeout(p.timer);p.reject(e);}client.pending.clear();});
@@ -676,6 +702,7 @@ async function interrupt(chatId,agentId){
   const group=groupById(chatId);
   const targets=[...clients.values()].filter(client=>client.busy&&(agentId?client.chat.id===agentId&&(!group||client.group?.id===group.id):group?client.group?.id===group.id:client.chat.id===chatId));
   if(!targets.length)throw Error('El agente ya no está trabajando');
+  const targetIds=new Set(targets.map(client=>client.chat.id));if(targetIds.has(speechChatId))stopSpeech();else{for(let i=speechQueue.length-1;i>=0;i--)if(targetIds.has(speechQueue[i].chat.id))speechQueue.splice(i,1);for(const id of targetIds)cancelEdgeTtsRequests(undefined,id);}
   await Promise.all(targets.map(client=>command(client,'abort',{},10000)));
   return status();
 }
@@ -687,7 +714,7 @@ function resumeMic(){if(connected&&!muted&&!speechActive()&&(!participantBusy()|
 function speechActive(){return speechIdInProgress!==null||speechQueue.length>0||simultaneousSpeechIds.size>0;}
 let speechIdInProgress=null;
 let speechGeneration=Promise.resolve();
-function stopSpeech(){clearTimeout(speechTimer);speechId++;speechIdInProgress=null;speechChatId='';speechQueue.length=0;simultaneousSpeechIds.clear();send('speech',{type:'stop'});notify();}
+function stopSpeech(){clearTimeout(speechTimer);speechId++;speechIdInProgress=null;speechChatId='';speechQueue.length=0;simultaneousSpeechIds.clear();edgeSpeechStartedAt.clear();cancelEdgeTtsRequests();send('speech',{type:'stop'});notify();}
 function cleanSpeechText(text){
   return String(text||'')
     .replace(/```[^\n]*\n?/g,'').replace(/~~~[^\n]*\n?/g,'')
@@ -721,7 +748,31 @@ function generateKokoroSpeech(chat,text){
     child.stdin.write(JSON.stringify({id,text,voice:chat.voice})+'\n',error=>{if(error){clearTimeout(timer);kokoroTtsPending.delete(id);reject(error);}});
   });
 }
+const EDGE_TTS_MEMORY_LIMIT=32*1024*1024,EDGE_TTS_DISK_LIMIT=128*1024*1024;
+function releaseEdgeTtsSlot(){edgeTtsActive=Math.max(0,edgeTtsActive-1);while(edgeTtsActive<2&&edgeTtsWaiters.length){const waiter=edgeTtsWaiters.shift();if(!waiter.cancelled)waiter.grant();}}
+function acquireEdgeTtsSlot(ownerSpeechId,ownerChatId){return new Promise((resolve,reject)=>{const waiter={ownerSpeechId,ownerChatId,cancelled:false,reject,grant:()=>{edgeTtsActive++;let released=false;resolve(()=>{if(released)return;released=true;releaseEdgeTtsSlot();});}};if(edgeTtsActive<2)waiter.grant();else edgeTtsWaiters.push(waiter);});}
+function edgeTtsCacheKey(chat,text){return createHash('sha256').update(JSON.stringify(['edge',chat.voice,text,Number(chat.pitch)||0])).digest('hex');}
+function rememberEdgeTts(key,audio){const old=edgeTtsMemoryCache.get(key);if(old)edgeTtsMemoryBytes-=old.length;edgeTtsMemoryCache.delete(key);if(audio.length>EDGE_TTS_MEMORY_LIMIT)return;edgeTtsMemoryCache.set(key,audio);edgeTtsMemoryBytes+=audio.length;while(edgeTtsMemoryBytes>EDGE_TTS_MEMORY_LIMIT){const first=edgeTtsMemoryCache.keys().next().value;if(!first)break;const removed=edgeTtsMemoryCache.get(first);edgeTtsMemoryCache.delete(first);edgeTtsMemoryBytes-=removed?.length||0;}}
+function edgeTtsCacheFile(key){return path.join(app.getPath('userData'),'tts-cache',`${key}.mp3`);}
+async function readEdgeTtsCache(key){const memory=edgeTtsMemoryCache.get(key);if(memory){edgeTtsMemoryCache.delete(key);edgeTtsMemoryCache.set(key,memory);return memory;}try{const audio=await fs.promises.readFile(edgeTtsCacheFile(key));rememberEdgeTts(key,audio);return audio;}catch{return null;}}
+async function pruneEdgeTtsDiskCache(){try{const dir=path.join(app.getPath('userData'),'tts-cache'),files=await fs.promises.readdir(dir),items=[];let total=0;for(const name of files){if(!name.endsWith('.mp3'))continue;try{const file=path.join(dir,name),stat=await fs.promises.stat(file);total+=stat.size;items.push({file,size:stat.size,time:stat.mtimeMs});}catch{}}if(total<=EDGE_TTS_DISK_LIMIT)return;items.sort((a,b)=>a.time-b.time);for(const item of items){await fs.promises.rm(item.file,{force:true});total-=item.size;if(total<=EDGE_TTS_DISK_LIMIT)break;}}catch{}}
+async function writeEdgeTtsCache(key,audio){rememberEdgeTts(key,audio);try{const file=edgeTtsCacheFile(key),dir=path.dirname(file),temporary=`${file}.${randomUUID()}.tmp`;await fs.promises.mkdir(dir,{recursive:true});await fs.promises.writeFile(temporary,audio);await fs.promises.rename(temporary,file);void pruneEdgeTtsDiskCache();}catch{}}
+function rejectEdgeTtsPending(error,child){for(const [id,pending] of edgeTtsPending){if(child&&pending.child!==child)continue;clearTimeout(pending.timer);edgeTtsPending.delete(id);pending.releaseSlot?.();pending.reject(error);}}
+function ensureEdgeTtsWorker(){
+  if(edgeTtsChild&&!edgeTtsChild.killed&&edgeTtsChild.exitCode===null)return edgeTtsChild;
+  const child=spawnManaged(python(),['-u',whisperFile('edge_tts_worker.py')],{windowsHide:true,stdio:['pipe','pipe','pipe']},'tts');edgeTtsChild=child;let output=Buffer.alloc(0),stderr='';
+  child.stdout.on('data',chunk=>{output=output.length?Buffer.concat([output,chunk]):Buffer.from(chunk);for(;;){if(output.length<4)return;const headerLength=output.readUInt32BE(0);if(headerLength<2||headerLength>65536){child.kill();rejectEdgeTtsPending(Error('Protocolo Edge TTS inválido'),child);return;}if(output.length<4+headerLength)return;let header;try{header=JSON.parse(output.toString('utf8',4,4+headerLength));}catch{child.kill();rejectEdgeTtsPending(Error('Respuesta Edge TTS no válida'),child);return;}const dataLength=Number(header.length)||0;if(dataLength<0||dataLength>4*1024*1024){child.kill();rejectEdgeTtsPending(Error('Fragmento Edge TTS fuera de límite'),child);return;}const frameLength=4+headerLength+dataLength;if(output.length<frameLength)return;const data=dataLength?Buffer.from(output.subarray(4+headerLength,frameLength)):Buffer.alloc(0);output=output.subarray(frameLength);const pending=edgeTtsPending.get(String(header.id));if(!pending)continue;if(header.event==='started'){pending.serviceStartedAt=performance.now();}else if(header.event==='audio'){if(!pending.firstByteAt){pending.firstByteAt=performance.now();}if(pending.bytes+data.length>4*1024*1024){clearTimeout(pending.timer);edgeTtsPending.delete(String(header.id));pending.releaseSlot?.();try{child.stdin.write(JSON.stringify({op:'cancel',id:String(header.id)})+'\n');}catch{}pending.reject(Error('El audio Edge supera el límite de 4 MB'));continue;}const chunkAt=performance.now();if(pending.lastChunkAt)pending.maxChunkGapMs=Math.max(pending.maxChunkGapMs||0,chunkAt-pending.lastChunkAt);pending.lastChunkAt=chunkAt;pending.chunkCount=(pending.chunkCount||0)+1;pending.bytes+=data.length;pending.chunks.push(data);try{pending.onChunk?.(data);}catch(error){console.error('Edge TTS chunk delivery failed:',error);}}else if(header.event==='done'){clearTimeout(pending.timer);edgeTtsPending.delete(String(header.id));const audio=Buffer.concat(pending.chunks,pending.bytes);if(audio.length)void writeEdgeTtsCache(pending.cacheKey,audio);console.info('[Edge TTS]',JSON.stringify({firstByteMs:pending.firstByteAt?Math.round(pending.firstByteAt-pending.startedAt):null,totalMs:Math.round(performance.now()-pending.startedAt),serviceToFirstByteMs:pending.serviceStartedAt&&pending.firstByteAt?Math.round(pending.firstByteAt-pending.serviceStartedAt):null,chunks:pending.chunkCount,maxChunkGapMs:Math.round(pending.maxChunkGapMs||0),bytes:pending.bytes,cacheHit:false}));pending.releaseSlot?.();audio.length?pending.resolve(audio):pending.reject(Error('Edge TTS no devolvió audio'));}else{clearTimeout(pending.timer);edgeTtsPending.delete(String(header.id));pending.releaseSlot?.();if(header.event==='error')pending.reject(Error(String(header.error||'Edge Neural TTS falló')));else pending.reject(Error('Síntesis Edge TTS cancelada'));}}});
+  child.stderr.on('data',chunk=>{stderr=(stderr+String(chunk)).slice(-2000);});child.on('error',error=>{rejectEdgeTtsPending(error,child);if(edgeTtsChild===child)edgeTtsChild=null;});child.on('close',code=>{rejectEdgeTtsPending(Error(stderr.trim().slice(-500)||`Edge TTS terminó (${code})`),child);if(edgeTtsChild===child)edgeTtsChild=null;});return child;
+}
+async function requestEdgeTts(chat,text,{onChunk,ownerSpeechId,ownerChatId}={}){
+  const cacheKey=edgeTtsCacheKey(chat,text),startedAt=performance.now(),cached=await readEdgeTtsCache(cacheKey);
+  if(cached){for(let offset=0;offset<cached.length;offset+=8192)onChunk?.(cached.subarray(offset,Math.min(offset+8192,cached.length)));console.info('[Edge TTS]',JSON.stringify({firstByteMs:0,totalMs:Math.round(performance.now()-startedAt),bytes:cached.length,cacheHit:true}));return cached;}
+  const releaseSlot=await acquireEdgeTtsSlot(ownerSpeechId,ownerChatId);let child,id;
+  try{child=ensureEdgeTtsWorker();id=String(++edgeTtsRequestId);return await new Promise((resolve,reject)=>{const timer=setTimeout(()=>{const pending=edgeTtsPending.get(id);if(!pending)return;edgeTtsPending.delete(id);pending.releaseSlot?.();try{child.stdin.write(JSON.stringify({op:'cancel',id})+'\n');}catch{}reject(Error('Edge Neural TTS superó el límite de tiempo'));},45000);edgeTtsPending.set(id,{resolve,reject,timer,child,chunks:[],bytes:0,cacheKey,startedAt,firstByteAt:0,chunkCount:0,maxChunkGapMs:0,onChunk,ownerSpeechId,ownerChatId,releaseSlot});child.stdin.write(JSON.stringify({op:'speak',id,voice:chat.voice,text})+'\n',error=>{if(!error)return;const pending=edgeTtsPending.get(id);if(!pending)return;clearTimeout(timer);edgeTtsPending.delete(id);pending.releaseSlot?.();reject(error);});});}catch(error){releaseSlot();throw error;}
+}
+function cancelEdgeTtsRequests(ownerSpeechId,ownerChatId){for(const waiter of edgeTtsWaiters){if((ownerSpeechId===undefined||waiter.ownerSpeechId===ownerSpeechId)&&(ownerChatId===undefined||waiter.ownerChatId===ownerChatId)){waiter.cancelled=true;waiter.reject(Error('Síntesis Edge TTS cancelada'));}}for(const [id,pending] of edgeTtsPending){if(ownerSpeechId!==undefined&&pending.ownerSpeechId!==ownerSpeechId)continue;if(ownerChatId!==undefined&&pending.ownerChatId!==ownerChatId)continue;try{pending.child.stdin.write(JSON.stringify({op:'cancel',id})+'\n');}catch{}clearTimeout(pending.timer);edgeTtsPending.delete(id);pending.releaseSlot?.();pending.reject(Error('Síntesis Edge TTS cancelada'));}}
 function generateSpeech(chat,text){
+  if(voiceEngine==='edge')return requestEdgeTts(chat,text);
   if(voiceEngine==='kokoro')return generateKokoroSpeech(chat,text);
   return new Promise((resolve,reject)=>{
     const child=spawnManaged(python(),['-u',whisperFile('tts.py'),voiceEngine,chat.voice,chat.accent,text],{windowsHide:true,stdio:['ignore','pipe','pipe']},'tts-oneshot');
@@ -746,11 +797,16 @@ function splitSpeech(text,maxLength=430){
   }
   const last=remaining.join('').trim();if(last)chunks.push(last);return chunks;
 }
+function enqueueStreamingSpeech(client,text,flush=false){
+  if(!connected||!participantIds.includes(client.chat.id)||voiceEngine!=='edge')return;
+  client.speechPending=(client.speechPending||'')+String(text||'');
+  for(;;){const pending=client.speechPending||'',limit=client.speechSegmentsQueued?230:100;let cut=0;const ends=[...pending.matchAll(/[.!?;:]["'”’)]*(?:\s+|$)/g)];const eligible=ends.filter(match=>match.index+match[0].trimEnd().length<=limit&&match.index+match[0].trimEnd().length>=10);if(eligible.length){const match=eligible[eligible.length-1];cut=match.index+match[0].trimEnd().length;}else if(ends.length&&ends[0].index+ends[0][0].trimEnd().length>limit){const match=ends[0];cut=match.index+match[0].trimEnd().length;}else if(pending.length>limit){const space=pending.lastIndexOf(' ',limit);if(space>=Math.floor(limit*.65))cut=space;}else if(flush&&pending.trim())cut=pending.length;if(!cut)break;const raw=pending.slice(0,cut).trim();client.speechPending=pending.slice(cut).trimStart();const spoken=cleanSpeechText(raw);if(spoken){client.speechSegmentsQueued=(client.speechSegmentsQueued||0)+1;enqueueSpeech(client.chat,spoken);}}
+}
 function enqueueSpeech(chat,text,preGeneratedAudio=null){
   if(!connected||!participantIds.includes(chat.id))return;
   const spoken=cleanSpeechText(text);if(!spoken)return;
   splitSpeech(spoken).forEach((chunk,index)=>speechQueue.push({chat,text:chunk,audioPromise:index===0?preGeneratedAudio:null,preGenerated:index===0&&!!preGeneratedAudio}));
-  pauseMic();if(speechIdInProgress===null)nextSpeech();
+  pauseMic();if(speechIdInProgress===null)nextSpeech();else if(voiceEngine==='edge'&&speechQueue.length===1)prefetchNextSpeech();
 }
 function prepareSpeech(item){
   if(item.preGenerated){
@@ -763,7 +819,7 @@ function prepareSpeech(item){
   }
   return item.audioPromise;
 }
-function prefetchNextSpeech(){if(speechQueue.length)prepareSpeech(speechQueue[0]);}
+function prefetchNextSpeech(){if(!speechQueue.length)return;const item=speechQueue[0];if(voiceEngine==='edge'){if(!item.audioPromise)item.audioPromise=requestEdgeTts(item.chat,item.text,{ownerSpeechId:speechIdInProgress,ownerChatId:item.chat.id}).catch(error=>{item.audioPromise=null;console.warn('Edge TTS prefetch failed:',error.message||error);return null;});return;}prepareSpeech(item);}
 function playGreeting(chat,text,preGeneratedAudio){
   if(!connected||!participantIds.includes(chat.id))return;
   const id=++speechId,callGeneration=generation;simultaneousSpeechIds.set(id,chat.id);pauseMic();notify();
@@ -771,7 +827,7 @@ function playGreeting(chat,text,preGeneratedAudio){
   Promise.resolve(preGeneratedAudio).then(audio=>{
     if(!audio){release();send('diagnostic',`No se pudo preparar el saludo de ${chat.name}`);return;}
     if(callGeneration!==generation||!connected||!participantIds.includes(chat.id)){release();return;}
-    send('speech',{type:'play',id,chatId:chat.id,audio:audio.toString('base64'),pitch:chat.pitch,simultaneous:true});
+    send('speech',{type:'play',id,chatId:chat.id,audio,pitch:chat.pitch,simultaneous:true});
   }).catch(error=>{release();send('diagnostic',`No se pudo preparar el saludo de ${chat.name}: ${error.message||error}`);});
 }
 function finishSimultaneousSpeech(id){if(!simultaneousSpeechIds.delete(id))return;if(speechIdInProgress===null&&speechQueue.length)nextSpeech();else if(speechIdInProgress===null&&!speechQueue.length)resumeMic();}
@@ -780,17 +836,25 @@ function nextSpeech(){
   const next=speechQueue.shift();if(!next){resumeMic();return;}
   const id=++speechId;speechIdInProgress=id;
   const {chat,text}=next;speechChatId=chat.id;notify();
+  if(voiceEngine==='edge'){
+    setActivity(`${chat.name} está preparando su voz`);edgeSpeechStartedAt.set(id,performance.now());send('speech',{type:'stream-start',id,chatId:chat.id,pitch:chat.pitch});
+    const sendChunks=(audio)=>{for(let offset=0;offset<audio.length;offset+=8192)send('speech',{type:'stream-chunk',id,chatId:chat.id,audioChunk:audio.subarray(offset,Math.min(offset+8192,audio.length))});};
+    const onAudioChunk=audioChunk=>send('speech',{type:'stream-chunk',id,chatId:chat.id,audioChunk});
+    const stream=async()=>{if(next.audioPromise){const prefetched=await next.audioPromise;next.audioPromise=null;if(prefetched)sendChunks(prefetched);else await requestEdgeTts(chat,text,{ownerSpeechId:id,ownerChatId:chat.id,onChunk:onAudioChunk});}else await requestEdgeTts(chat,text,{ownerSpeechId:id,ownerChatId:chat.id,onChunk:onAudioChunk});if(speechIdInProgress===id&&connected)send('speech',{type:'stream-end',id});};
+    void stream().catch(error=>{if(speechIdInProgress!==id)return;send('speech',{type:'stream-error',id,error:error.message||String(error)});fail(`Voz de ${chat.name}: ${error.message||error}`);finishSpeech(id);});prefetchNextSpeech();
+    speechTimer=setTimeout(()=>{if(speechIdInProgress===id){cancelEdgeTtsRequests(id);send('speech',{type:'stream-error',id,error:'La reproducción de voz tardó demasiado'});fail('La reproducción de voz tardó demasiado');finishSpeech(id);}},90000);return;
+  }
   if(!next.audioPromise)setActivity(`${chat.name} está preparando su voz`);
   prepareSpeech(next).then(result=>{
     if(speechIdInProgress!==id||!connected)return;
     if(result?.error)throw result.error;
     setActivity(`${chat.name} está hablando`);
-    send('speech',{type:'play',id,chatId:chat.id,audio:result.toString('base64'),pitch:chat.pitch});
+    send('speech',{type:'play',id,chatId:chat.id,audio:result,pitch:chat.pitch});
     prefetchNextSpeech();
     speechTimer=setTimeout(()=>{if(speechIdInProgress===id){fail('La reproducción de voz tardó demasiado');finishSpeech(id);}},90000);
   }).catch(error=>{if(speechIdInProgress!==id)return;fail(`Voz de ${chat.name}: ${error.message||error}`);finishSpeech(id);});
 }
-function finishSpeech(id){if(id!==speechIdInProgress)return;clearTimeout(speechTimer);speechIdInProgress=null;speechChatId='';if(connected){setActivity('En llamada');nextSpeech();}}
+function finishSpeech(id){if(id!==speechIdInProgress)return;clearTimeout(speechTimer);edgeSpeechStartedAt.delete(id);speechIdInProgress=null;speechChatId='';if(connected){setActivity('En llamada');nextSpeech();}}
 function validateFiles(files){
   if(!Array.isArray(files)||files.length>10)throw Error('Adjunta como máximo 10 archivos');
   return files.map(file=>{
@@ -812,7 +876,7 @@ function runPrivatePromptQueue(client){
   const queue=privatePromptQueues.get(client.key);if(client.busy||!queue?.length)return;
   const item=queue.shift();if(!queue.length)privatePromptQueues.delete(client.key);
   if(!item.existing)appendMessage(client.chat,'you',item.text,item.source,item.images,undefined,item.id,item.files);
-  client.busy=true;client.activePromptMessageId=item.id;client.lastText='';client.turnError='';client.streamId=`stream-${client.chat.id}-${item.id}`;client.streamTime=Date.now();client.lastStreamText='';client.activity='Pensando';errorText='';notify();
+  client.busy=true;client.activePromptMessageId=item.id;client.lastText='';client.turnError='';client.speechPending='';client.speechSegmentsQueued=0;client.firstTokenAt=0;client.streamId=`stream-${client.chat.id}-${item.id}`;client.streamTime=Date.now();client.streamStartedAt=performance.now();client.lastStreamText='';client.activity='Pensando';errorText='';notify();
   command(client,'prompt',{message:filePromptText(item.text,item.files),...(item.images.length?{images:item.images}:{})}).then(result=>{
     if(result?.disposition==='handled'){client.busy=false;client.activePromptMessageId='';client.activity='Listo';notify();resumeMic();runPrivatePromptQueue(client);}
   }).catch(error=>{client.busy=false;client.activePromptMessageId='';client.activity='Error';fail(`${client.chat.name}: ${error.message}`);notify();resumeMic();runPrivatePromptQueue(client);});
@@ -849,7 +913,7 @@ function runGroupPromptQueue(client){
   const transcript=group.messages.map((message,index)=>({message,index})).slice(cursor).filter(({message,index})=>message.who!=='you'||index<=messageIndex).map(({message})=>`${message.name}: ${message.text}`).join('\n');
   group.cursors[client.chat.id]=messageIndex+1;persist();
   const attachmentFiles=item.files||pendingGroupMessages.get(item.messageId)?.files||[];const prompt=`[TalkToPi grupo: ${group.name}]\nTodos los participantes pueden leer estos mensajes. La mención @everyone dirige el mensaje a todos los agentes. Responde como ${client.chat.name} al último mensaje dirigido a ti, teniendo en cuenta todo lo dicho.\n${transcript}${attachmentFiles.length?`\n\n${filePromptText('',attachmentFiles)}`:''}`;
-  client.busy=true;client.activePromptMessageId=item.messageId;client.lastText='';client.turnError='';client.streamId=`stream-${client.chat.id}-${item.messageId}`;client.streamTime=Date.now();client.lastStreamText='';client.activity='Pensando';notify();
+  client.busy=true;client.activePromptMessageId=item.messageId;client.lastText='';client.turnError='';client.speechPending='';client.speechSegmentsQueued=0;client.firstTokenAt=0;client.streamId=`stream-${client.chat.id}-${item.messageId}`;client.streamTime=Date.now();client.streamStartedAt=performance.now();client.lastStreamText='';client.activity='Pensando';notify();
   command(client,'prompt',{message:prompt,...(item.images.length?{images:item.images}:{})}).then(result=>{
     if(result?.disposition==='handled'){client.busy=false;client.activePromptMessageId='';client.activity='Listo';notify();resumeMic();runGroupPromptQueue(client);}
   }).catch(error=>{
@@ -944,13 +1008,13 @@ function removeParticipant(id){
   if(!participantIds.includes(id))return;
   if(speechChatId===id)stopSpeech();
   for(const [speechId,chatId] of simultaneousSpeechIds)if(chatId===id){simultaneousSpeechIds.delete(speechId);send('speech',{type:'stop-one',id:speechId});}
-  for(let i=speechQueue.length-1;i>=0;i--)if(speechQueue[i].chat.id===id)speechQueue.splice(i,1);
+  for(let i=speechQueue.length-1;i>=0;i--)if(speechQueue[i].chat.id===id)speechQueue.splice(i,1);cancelEdgeTtsRequests(undefined,id);
   participantIds=participantIds.filter(item=>item!==id);deafenedIds=deafenedIds.filter(item=>item!==id);
   if(focusedId===id)focusedId=participantIds[0]||'';
   if(!participantIds.length)endCall();else notify();
 }
 async function join(language='es',initiator='Tú'){
-  if(connected||dialing)return status();
+  if(connected||dialing)return status();if(voiceEngine==='edge')ensureEdgeTtsWorker();
   const resolvedLanguage=resolveMoonshineLanguage(language),warning=moonshineLanguageWarning(resolvedLanguage.requested,resolvedLanguage.language);
   const token=++generation,startedAt=Date.now(),targetId=selectedId;dialing=true;dialingTargetId=targetId;errorText=warning;if(warning)send('diagnostic',warning);setActivity('Llamando…');
   try{
@@ -1026,7 +1090,7 @@ function deleteChat(chatId){
 }
 function createChat(){
   const current=chatById(selectedId)||chatById(groupById(selectedId)?.memberIds[0]);const profile=newProfile();
-  const project=current?.project||'';const chat={id:randomUUID(),sessionId:randomUUID(),project,launchCommand:current?.launchCommand||detectProjectLaunchCommand(project),messages:[],createdAt:Date.now(),compactionCount:0,color:randomAgentColor(new Set(chats.map(item=>item.color))),...profile};
+  const project=current?.project||'';const chat={id:randomUUID(),sessionId:randomUUID(),project,launchCommand:current?.launchCommand||detectProjectLaunchCommand(project),installCommand:current?.installCommand||'',messages:[],createdAt:Date.now(),compactionCount:0,color:randomAgentColor(new Set(chats.map(item=>item.color))),...profile};
   chats.push(chat);selectedId=chat.id;persist();notify();return status();
 }
 const knownPiProviders=[['openai-codex','OpenAI Codex'],['openai','OpenAI API'],['anthropic','Anthropic'],['github-copilot','GitHub Copilot'],['google','Google Gemini'],['openrouter','OpenRouter'],['mistral','Mistral'],['deepseek','DeepSeek'],['xai','xAI'],['groq','Groq']];
@@ -1326,14 +1390,18 @@ app.whenReady().then(()=>{
       case 'projectFileDelete':{const root=projectDirectory(data?.id),target=projectFilePath(root,data?.path);if(!data?.path||target===root)throw Error('No se puede eliminar la carpeta raíz del proyecto');fs.rmSync(target,{recursive:true,force:false});return true;}
       case 'projectFileTransfer':{const root=projectDirectory(data?.id),source=projectFilePath(root,data?.source),destinationDir=projectFilePath(root,data?.destination);if(!data?.source||!fs.existsSync(source)||!fs.statSync(destinationDir).isDirectory())throw Error('No se encontró el elemento o la carpeta de destino');const destination=projectFilePath(root,path.join(destinationDir,path.basename(source)));if(destination===source)return true;if(fs.existsSync(destination))throw Error('Ya existe un elemento con ese nombre en el destino');if(fs.statSync(source).isDirectory()&&destination.startsWith(source+path.sep))throw Error('No puedes pegar una carpeta dentro de sí misma');if(data?.move)fs.renameSync(source,destination);else copyProjectTree(source,destination);return true;}
       case 'projectFileReveal':{const root=projectDirectory(data?.id),target=projectFilePath(root,data?.path||'');if(!fs.existsSync(target))throw Error('El elemento ya no existe');if(fs.statSync(target).isDirectory())await shell.openPath(target);else shell.showItemInFolder(target);return true;}
-      case 'setProjectLaunchCommand':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(projectServers.has(chat.id))throw Error('Detén el servidor antes de cambiar el comando');const command=String(data?.command||'').trim();if(command.length>500)throw Error('El comando no puede superar 500 caracteres');chat.launchCommand=command;persist();notify();return status();}
+      case 'setProjectLaunchCommand':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(projectServers.has(chat.id))throw Error('Detén el proceso del proyecto antes de cambiar el comando');const command=String(data?.command||'').trim();if(command.length>500)throw Error('El comando no puede superar 500 caracteres');chat.launchCommand=command;persist();notify();return status();}
+      case 'setProjectInstallCommand':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(projectServers.has(chat.id))throw Error('Detén el proceso del proyecto antes de cambiar el comando');const command=String(data?.command||'').trim();if(command.length>500)throw Error('El comando no puede superar 500 caracteres');chat.installCommand=command;persist();notify();return status();}
       case 'inferProjectLaunchCommand':return inferProjectLaunchCommand(data?.id);
-      case 'startProjectServer':return startProjectServer(data?.id);
+      case 'startProjectServer':return startProjectServer(data?.id,{installDependencies:data?.installDependencies===true});
       case 'stopProjectServer':return stopProjectServer(data?.id);
       case 'openProjectTerminal':return openProjectTerminal(data?.id);
       case 'projectTerminalState':return projectTerminalState(data?.id);
       case 'openAgentTerminal':return openAgentTerminal(data?.id);
       case 'agentTerminalState':return agentTerminalState(data?.id);
+      case 'gitHubStatus':return githubAccounts();
+      case 'gitHubLogin':return withGitChildTracker((child,kind)=>registerManagedChild(child,kind),()=>githubLogin(!!data?.force));
+      case 'gitPublishGithub':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)throw Error('Este chat todavía no tiene una carpeta de proyecto.');return withGitChildTracker((child,kind)=>registerManagedChild(child,kind),()=>publishGitHubRepository(chat.project,data||{}));}
       case 'gitStatus':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)return {available:false,reason:'Este agente todavía no tiene una carpeta de proyecto.'};return withGitChildTracker((child,kind)=>registerManagedChild(child,kind),()=>readGitStatus(chat.project));}
       case 'gitAction':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)throw Error('Este agente todavía no tiene una carpeta de proyecto.');const result=await withGitChildTracker((child,kind)=>registerManagedChild(child,kind),()=>runGitAction(chat.project,String(data?.action||''),data||{}));send('diagnostic',`Git · ${chat.name}: ${String(data?.action||'')}`);return result;}
       case 'gitDiff':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)throw Error('Este agente todavía no tiene una carpeta de proyecto.');return withGitChildTracker((child,kind)=>registerManagedChild(child,kind),()=>readGitDiff(chat.project,String(data?.path||'')));}
@@ -1358,7 +1426,7 @@ app.whenReady().then(()=>{
         if(!project||!fs.existsSync(project)||!fs.statSync(project).isDirectory())throw Error('La carpeta del proyecto ya no existe');
         const targets=data?.allAgents?chats:[chat],canChange=target=>!dialing&&!projectServers.has(target.id)&&!(connected&&participantIds.includes(target.id))&&![...starting.keys()].some(key=>key===target.id||key.endsWith(`:${target.id}`))&&![...clients.values()].some(client=>client.chat.id===target.id&&client.busy);
         const blocked=targets.find(target=>!canChange(target));if(blocked)throw Error(data?.allAgents?`${blocked.name} está trabajando, en una llamada o ejecutando un servidor. Detén esas tareas antes de asignar el proyecto a todos.`:'El agente empezó a trabajar o inició un servidor; vuelve a intentarlo');
-        for(const target of targets){if(target.project===project)continue;for(const client of clients.values())if(client.chat.id===target.id)void shutdownPiClient(client);target.project=project;target.launchCommand=detectProjectLaunchCommand(project);if(target.legacy){target.legacy=false;target.sessionId=randomUUID();}}
+        for(const target of targets){if(target.project===project)continue;for(const client of clients.values())if(client.chat.id===target.id)void shutdownPiClient(client);target.project=project;target.launchCommand=detectProjectLaunchCommand(project);target.installCommand='';if(target.legacy){target.legacy=false;target.sessionId=randomUUID();}}
         persist();notify();return status();
       }
       case 'chooseProject':{
@@ -1387,7 +1455,7 @@ app.whenReady().then(()=>{
         const id=data?.id;if(id!==null&&(!Number.isInteger(id)||!inputDevices.some(d=>d.id===id)))throw Error('Micrófono no disponible');
         inputDevice=id;persist();workerCommand({type:'device',id});notify();return status();
       }
-      case 'voiceEngine':if(!['edge','google','kokoro'].includes(data?.engine))throw Error('Motor de voz no válido');voiceEngine=data.engine;persist();notify();return status();
+      case 'voiceEngine':if(!['edge','google','kokoro'].includes(data?.engine))throw Error('Motor de voz no válido');voiceEngine=data.engine;if(voiceEngine==='edge')ensureEdgeTtsWorker();persist();notify();return status();
       case 'whisperModel':return status();
       case 'availableModels':return listAvailableModels();
       case 'chatModelSettings':return chatModelSettings(data?.chatId);
@@ -1412,7 +1480,8 @@ app.whenReady().then(()=>{
       case 'getAlwaysAllowSensitiveActions':return alwaysAllowSensitiveActions;
       case 'setAlwaysAllowSensitiveActions':return setAlwaysAllowSensitiveActions(!!data?.enabled);
       case 'resources':return resourceUsage();
-      case 'playbackComplete':if(data?.simultaneous)finishSimultaneousSpeech(data?.id);else finishSpeech(data?.id);return status();
+      case 'playbackStarted':{const started=edgeSpeechStartedAt.get(Number(data?.id));if(started!==undefined)console.info('[Edge TTS]',JSON.stringify({timeToFirstSoundMs:Math.round(performance.now()-started)}));return status();}
+      case 'playbackComplete':edgeSpeechStartedAt.delete(Number(data?.id));if(data?.simultaneous)finishSimultaneousSpeech(data?.id);else finishSpeech(data?.id);return status();
       default:throw Error('Acción no permitida');
     }
   });

@@ -1,14 +1,24 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {parseWindowsProcessRows,measureProcessTree}=require('../electron/process-memory.cjs');
+const {parseWindowsProcessRows,findProjectProcessRoots,measureProcessTree}=require('../electron/process-memory.cjs');
 
 test('normaliza instantáneas Windows tanto de un proceso como de una lista',()=>{
   assert.deepEqual(parseWindowsProcessRows('{"ProcessId":12,"ParentProcessId":1,"Name":"node.exe","WorkingSetSize":1048576}'),[
-    {pid:12,parentPid:1,name:'node.exe',workingSetBytes:1048576},
+    {pid:12,parentPid:1,name:'node.exe',commandLine:'',workingSetBytes:1048576},
   ]);
-  assert.deepEqual(parseWindowsProcessRows('[{"ProcessId":0},{"ProcessId":13,"ParentProcessId":2,"Name":"python.exe","WorkingSetSize":2097152}]'),[
-    {pid:13,parentPid:2,name:'python.exe',workingSetBytes:2097152},
+  assert.deepEqual(parseWindowsProcessRows('[{"ProcessId":0},{"ProcessId":13,"ParentProcessId":2,"Name":"python.exe","WorkingSetSize":2097152,"CommandLine":"python worker.py"}]'),[
+    {pid:13,parentPid:2,name:'python.exe',commandLine:'python worker.py',workingSetBytes:2097152},
   ]);
+});
+
+test('detecta procesos externos cuyo comando apunta a una carpeta de proyecto',()=>{
+  const rows=[
+    {pid:99,parentPid:1,name:'node.exe',commandLine:'node electron-cli.js'},
+    {pid:100,parentPid:99,name:'electron.exe',commandLine:'electron .'},
+    {pid:200,parentPid:2,name:'node.exe',commandLine:'node "C:/work/demo/node_modules/vite/bin/vite.js" --host'},
+    {pid:201,parentPid:2,name:'node.exe',commandLine:'node C:/work/unrelated/server.js'},
+  ];
+  assert.deepEqual(findProjectProcessRoots(rows,['C:\\work\\demo'],[{pid:100,kind:'electron'}]),[{pid:99,kind:'project'},{pid:200,kind:'project'}]);
 });
 
 test('suma solo Electron y los árboles de hijos registrados, por PID y categoría',()=>{

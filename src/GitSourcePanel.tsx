@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertCircle, Check, ChevronDown, CircleDot, FileDiff, GitBranch, GitCommit, Minus, MoreHorizontal, Plus, RefreshCw, Sparkles, Upload, X } from 'lucide-react';
+import { AlertCircle, Check, ChevronDown, CircleDot, FileDiff, GitBranch, GitCommit, Github, Minus, MoreHorizontal, Plus, RefreshCw, Sparkles, Upload, X } from 'lucide-react';
 import { useLanguage } from './i18n';
 
 type GitCommitInfo = { hash: string; subject: string; author: string; date: string };
@@ -15,11 +15,23 @@ function fileParts(filePath: string) { const normalized=filePath.replace(/\\/g,'
 function fileKindLabel(change: GitChange) { return change.kind==='untracked'?'U':change.kind==='added'?'A':change.kind==='deleted'?'D':change.kind==='renamed'?'R':change.code.trim()||'M'; }
 function formatCommitDate(value:string) { const date=new Date(value);return Number.isNaN(date.getTime())?value:new Intl.DateTimeFormat('es',{day:'2-digit',month:'short',year:'numeric'}).format(date); }
 
-function GitPresence({open,flow=false,children}:{open:boolean;flow?:boolean;children:ReactNode}){
+function GitPresence({open,flow=false,className='',children}:{open:boolean;flow?:boolean;className?:string;children:ReactNode}){
   const [mounted,setMounted]=useState(open);
   useEffect(()=>{if(open){setMounted(true);return;}if(!mounted)return;const timer=window.setTimeout(()=>setMounted(false),180);return()=>window.clearTimeout(timer);},[open,mounted]);
   if(!mounted)return null;
-  return <div className={`git-presence ${flow?'flow':''} ${open?'is-open':'is-closing'}`} aria-hidden={!open}><div className="git-presence-inner">{children}</div></div>;
+  return <div className={`git-presence ${flow?'flow':''} ${className} ${open?'is-open':'is-closing'}`} aria-hidden={!open}><div className="git-presence-inner">{children}</div></div>;
+}
+
+type GitHubInfo={available:boolean;accounts:string[];error?:string};
+function GitHubPublishForm({open,name,setName,isPrivate,setPrivate,confirmed,setConfirmed,info,checking,busy,initializeLocal,onConnect,onSwitch,onSubmit,onCancel}:{open:boolean;name:string;setName:(value:string)=>void;isPrivate:boolean;setPrivate:(value:boolean)=>void;confirmed:boolean;setConfirmed:(value:boolean)=>void;info:GitHubInfo|null;checking:boolean;busy:boolean;initializeLocal:boolean;onConnect:(force?:boolean)=>void;onSwitch:()=>void;onSubmit:()=>void;onCancel:()=>void}){
+  return <GitPresence open={open} className="git-github-presence"><form className="git-github-setup" onSubmit={event=>{event.preventDefault();onSubmit();}}>
+    <div className="git-commit-heading"><label htmlFor="git-github-repo-name">Nombre del repositorio</label><Github size={14}/></div>
+    <input id="git-github-repo-name" className="git-github-name" value={name} maxLength={100} onChange={event=>setName(event.target.value)} placeholder="mi-proyecto" autoComplete="off"/>
+    <div className="git-github-switch-row"><span><strong>Repositorio privado</strong><small>{isPrivate?'Solo tú y las personas que invites podrán verlo.':'Cualquiera podrá ver y descargar sus archivos.'}</small></span><button type="button" role="switch" aria-checked={isPrivate} aria-label="Repositorio privado" className={`git-switch${isPrivate?' on':''}`} disabled={busy} onClick={()=>setPrivate(!isPrivate)}><i/></button></div>
+    <div className="git-github-account">{busy&&info?.accounts.length?<><Github size={13}/><span>Publicando en GitHub…</span></>:busy||checking?<span className="git-github-account-skeleton" role="status" aria-label="Cargando cuenta de GitHub"><i/><i/></span>:info?.accounts.length?<><Github size={13}/><span className="git-github-account-name">Conectado como <strong>{info.accounts[0]}</strong></span><button type="button" disabled={busy} onClick={onSwitch}>Cambiar</button></>:info?.available?<><span>No hay una cuenta conectada.</span><button type="button" disabled={busy} onClick={()=>onConnect(false)}>Conectar</button></>:<span className="error">{info?.error||'Git Credential Manager no está disponible.'}</span>}</div>
+    <div className="git-github-switch-row git-github-consent"><span><strong>Confirmar subida</strong><small>Revisé que los archivos que Git no ignore no contengan claves ni datos privados.</small></span><button type="button" role="switch" aria-checked={confirmed} aria-label="Confirmar subida de archivos" className={`git-switch${confirmed?' on':''}`} disabled={busy} onClick={()=>setConfirmed(!confirmed)}><i/></button></div>
+    <div className="git-github-actions"><button type="button" onClick={onCancel}>Cancelar</button><button type="submit" disabled={!name.trim()||!confirmed||!info?.accounts.length||!!busy||checking}>{busy?'Publicando…':initializeLocal?'Inicializar y publicar':'Crear remoto y subir commits'}</button></div>
+  </form></GitPresence>;
 }
 
 function GitCollapse({open,children}:{open:boolean;children:ReactNode}){
@@ -44,6 +56,7 @@ export default function GitSourcePanel({ chatId, project, isGroup, leftOffset, o
   const [status,setStatus]=useState<GitStatus|null>(null),[error,setError]=useState(''),[loading,setLoading]=useState(false),[busyAction,setBusyAction]=useState('');
   const [commitMessage,setCommitMessage]=useState(''),[commitAwaitingPush,setCommitAwaitingPush]=useState(false),[showActions,setShowActions]=useState(false),[stagedOpen,setStagedOpen]=useState(true),[changesOpen,setChangesOpen]=useState(true),[graphOpen,setGraphOpen]=useState(true),[historyLimit,setHistoryLimit]=useState(12);
   const [createBranchOpen,setCreateBranchOpen]=useState(false),[newBranchName,setNewBranchName]=useState(''),[branchMenuOpen,setBranchMenuOpen]=useState(false),[addRemoteOpen,setAddRemoteOpen]=useState(false),[remoteName,setRemoteName]=useState('origin'),[remoteUrl,setRemoteUrl]=useState('');
+  const [publishOpen,setPublishOpen]=useState(false),[repositoryName,setRepositoryName]=useState(''),[repositoryPrivate,setRepositoryPrivate]=useState(true),[publishConfirmed,setPublishConfirmed]=useState(false),[githubInfo,setGithubInfo]=useState<GitHubInfo|null>(null),[githubChecking,setGithubChecking]=useState(false),[githubNotice,setGithubNotice]=useState('');
   const [selection,setSelection]=useState<DiffSelection|null>(null),[diffTab,setDiffTab]=useState<'working'|'staged'>('working'),[diffError,setDiffError]=useState(''),[generatingCommitMessage,setGeneratingCommitMessage]=useState(false);
   const actionsMenuRef=useRef<HTMLDivElement|null>(null);
   useEffect(()=>{onActivityChange?.(!!(busyAction||generatingCommitMessage));return()=>onActivityChange?.(false);},[busyAction,generatingCommitMessage,onActivityChange]);
@@ -62,7 +75,7 @@ export default function GitSourcePanel({ chatId, project, isGroup, leftOffset, o
     sync();const timer=window.setInterval(sync,4000);document.addEventListener('visibilitychange',sync);
     return()=>{active=false;window.clearInterval(timer);document.removeEventListener('visibilitychange',sync);};
   },[refresh,isGroup,chatId,project]);
-  useEffect(()=>{setCommitMessage('');setCommitAwaitingPush(false);setSelection(null);setHistoryLimit(12);},[chatId]);
+  useEffect(()=>{setCommitMessage('');setCommitAwaitingPush(false);setSelection(null);setHistoryLimit(12);setGithubInfo(null);setGithubNotice('');setPublishOpen(false);setPublishConfirmed(false);const folder=(project||'').replace(/[\\/]+$/,'').split(/[\\/]/).pop()||'proyecto';setRepositoryName(folder.replace(/[^A-Za-z0-9_.-]+/g,'-').replace(/^[.-]+|[.-]+$/g,'')||'proyecto');},[chatId,project]);
   useEffect(()=>{if(!selection)return;const escape=(event:KeyboardEvent)=>{if(event.key==='Escape')setSelection(null);};window.addEventListener('keydown',escape);return()=>window.removeEventListener('keydown',escape);},[selection]);
   useEffect(()=>{if(!branchMenuOpen)return;const escape=(event:KeyboardEvent)=>{if(event.key==='Escape')setBranchMenuOpen(false);};window.addEventListener('keydown',escape);return()=>window.removeEventListener('keydown',escape);},[branchMenuOpen]);
   useEffect(()=>{if(!showActions)return;const pointer=(event:PointerEvent)=>{const target=event.target;if(target instanceof Node&&actionsMenuRef.current?.contains(target))return;if(target instanceof Element&&target.closest('.git-actions-toggle'))return;setShowActions(false);};const escape=(event:KeyboardEvent)=>{if(event.key==='Escape')setShowActions(false);};document.addEventListener('pointerdown',pointer);window.addEventListener('keydown',escape);return()=>{document.removeEventListener('pointerdown',pointer);window.removeEventListener('keydown',escape);};},[showActions]);
@@ -72,6 +85,26 @@ export default function GitSourcePanel({ chatId, project, isGroup, leftOffset, o
     setBusyAction(action);setError('');setShowActions(false);
     try{const updated=await window.talk.invoke('gitAction',{id:chatId,action,...payload}) as GitStatus;setStatus(updated);if(action==='commit'||action==='commitAll'){setCommitMessage('');setCommitAwaitingPush(true);}if(action==='push')setCommitAwaitingPush(false);if(action==='createBranch'){setCreateBranchOpen(false);setNewBranchName('');setBranchMenuOpen(false);}if(action==='checkout'||action==='checkoutRemote'){setBranchMenuOpen(false);setCommitAwaitingPush(false);}if(action==='addRemote'){setAddRemoteOpen(false);setRemoteUrl('');}if(selection&&!updated.changes?.some(change=>change.path===selection.path))setSelection(null);}
     catch(cause){setError(errorText(cause));}
+    finally{setBusyAction('');}
+  }
+  async function loadGitHubInfo(){
+    setGithubChecking(true);
+    try{setGithubInfo(await window.talk.invoke('gitHubStatus') as GitHubInfo);}
+    catch(cause){setGithubInfo({available:false,accounts:[],error:errorText(cause)});}
+    finally{setGithubChecking(false);}
+  }
+  function openPublishForm(){setPublishOpen(true);setPublishConfirmed(false);setGithubNotice('');if(!githubInfo)void loadGitHubInfo();}
+  async function connectGitHub(force=false){
+    setBusyAction('githubLogin');setError('');
+    try{setGithubInfo(await window.talk.invoke('gitHubLogin',{force}) as GitHubInfo);}
+    catch(cause){setError(errorText(cause));}
+    finally{setBusyAction('');}
+  }
+  async function publishToGitHub(){
+    if(!chatId||busyAction||!publishConfirmed)return;
+    setBusyAction('publishGithub');setError('');setGithubNotice('');
+    try{const updated=await window.talk.invoke('gitPublishGithub',{id:chatId,name:repositoryName,private:repositoryPrivate}) as GitStatus&{githubUrl?:string;uploaded?:boolean};setStatus(updated);setPublishOpen(false);setPublishConfirmed(false);setGithubNotice(updated.githubUrl?(updated.uploaded?`Publicado en GitHub: ${updated.githubUrl}`:`Repositorio creado en GitHub: ${updated.githubUrl}. No había archivos que subir.`):'Repositorio publicado en GitHub.');}
+    catch(cause){setError(errorText(cause));try{setStatus(await window.talk.invoke('gitStatus',{id:chatId}) as GitStatus);}catch{}}
     finally{setBusyAction('');}
   }
   async function generateCommitMessage(){
@@ -91,11 +124,12 @@ export default function GitSourcePanel({ chatId, project, isGroup, leftOffset, o
   const changes=status?.changes||[],staged=changes.filter(change=>change.staged),unstaged=changes.filter(change=>change.unstaged);
   const showUploadCommit=commitAwaitingPush||(!changes.length&&!!status?.ahead);
   const projectName=status?.root?.split(/[\\/]/).filter(Boolean).pop()||project?.split(/[\\/]/).filter(Boolean).pop()||(isGroup?'Sin proyecto en común':'Sin proyecto');
-  const panelHeading=<div className="git-panel-heading dm-sidebar-label"><span className="git-panel-title">{t('versionControl')}</span><div className="git-panel-heading-actions"><button type="button" onClick={()=>void refresh()} disabled={loading||!!busyAction||isGroup||!project} title={t('refresh')} aria-label={t('refresh')}><RefreshCw size={14} className={loading?'spinning':''}/></button><button type="button" className="git-actions-toggle" onClick={()=>setShowActions(value=>!value)} disabled={isGroup||!project} title={t('moreActions')} aria-label={t('moreActions')} aria-expanded={showActions}><MoreHorizontal size={16}/></button></div><GitPresence open={showActions}><div className="git-actions-menu" ref={actionsMenuRef}><button type="button" disabled={!!busyAction||!status?.remotes?.length} onClick={()=>void runAction('fetch')}>{t('fetch')} <small>{t('updateRemoteRefs')}</small></button><button type="button" disabled={!!busyAction||!status?.remotes?.length} onClick={()=>void runAction('pull')}>{t('pullChanges')} <small>{t('fastForwardOnly')}</small></button><button type="button" disabled={!!busyAction||!status?.remotes?.length||showUploadCommit} onClick={()=>void runAction('push')}>{t('pushCommits')} <small>{t('sendLocalCommits')}</small></button><hr/><button type="button" disabled={!!busyAction||!commitMessage.trim()||!changes.length} onClick={()=>void runAction('commitAll',{message:commitMessage})}>{t('commitAll')} <small>{t('prepareConfirmAll')}</small></button><button type="button" disabled={!!busyAction||!changes.length} onClick={()=>void runAction('stash')}>{t('stash')} <small>{t('stashDescription')}</small></button><button type="button" disabled={!!busyAction||!status?.stashes?.length} onClick={()=>void runAction('stashPop')}>{t('applyStash')} <small>{status?.stashes?.[0]?.message||t('noSavedChanges')}</small></button><hr/><button type="button" disabled={!!busyAction||isGroup||!project} onClick={()=>{setShowActions(false);setAddRemoteOpen(value=>!value);}}>{t('configureRemote')}</button></div></GitPresence></div>;
+  const panelHeading=<div className="git-panel-heading dm-sidebar-label"><span className="git-panel-title">{t('versionControl')}</span><div className="git-panel-heading-actions"><button type="button" onClick={()=>void refresh()} disabled={loading||!!busyAction||isGroup||!project} title={t('refresh')} aria-label={t('refresh')}><RefreshCw size={14} className={loading?'spinning':''}/></button><button type="button" className="git-actions-toggle" onClick={()=>setShowActions(value=>!value)} disabled={isGroup||!project||!!(status&&!status.available)} title={t('moreActions')} aria-label={t('moreActions')} aria-expanded={showActions}><MoreHorizontal size={16}/></button></div><GitPresence open={showActions}><div className="git-actions-menu" ref={actionsMenuRef}><button type="button" disabled={!!busyAction||!status?.remotes?.length} onClick={()=>void runAction('fetch')}>{t('fetch')} <small>{t('updateRemoteRefs')}</small></button><button type="button" disabled={!!busyAction||!status?.remotes?.length} onClick={()=>void runAction('pull')}>{t('pullChanges')} <small>{t('fastForwardOnly')}</small></button><button type="button" disabled={!!busyAction||!status?.remotes?.length||showUploadCommit} onClick={()=>void runAction('push')}>{t('pushCommits')} <small>{t('sendLocalCommits')}</small></button><hr/><button type="button" disabled={!!busyAction||!commitMessage.trim()||!changes.length} onClick={()=>void runAction('commitAll',{message:commitMessage})}>{t('commitAll')} <small>{t('prepareConfirmAll')}</small></button><button type="button" disabled={!!busyAction||!changes.length} onClick={()=>void runAction('stash')}>{t('stash')} <small>{t('stashDescription')}</small></button><button type="button" disabled={!!busyAction||!status?.stashes?.length} onClick={()=>void runAction('stashPop')}>{t('applyStash')} <small>{status?.stashes?.[0]?.message||t('noSavedChanges')}</small></button><hr/><button type="button" disabled={!!busyAction||isGroup||!project} onClick={()=>{setShowActions(false);setAddRemoteOpen(value=>!value);}}>{t('configureRemote')}</button></div></GitPresence></div>;
   const projectDivider=<div className="git-project-divider dm-project-section-label" title={status?.root||project||'Sin proyecto'}><span>{projectName}</span></div>;
+  const githubPublishCard=<GitHubPublishForm open={publishOpen} name={repositoryName} setName={setRepositoryName} isPrivate={repositoryPrivate} setPrivate={setRepositoryPrivate} confirmed={publishConfirmed} setConfirmed={setPublishConfirmed} info={githubInfo} checking={githubChecking} busy={!!busyAction} initializeLocal={!status?.available} onConnect={force=>void connectGitHub(force)} onSwitch={()=>void connectGitHub(true)} onSubmit={()=>void publishToGitHub()} onCancel={()=>setPublishOpen(false)}/>;
   if(isGroup)return <div className="git-source-panel">{panelHeading}{projectDivider}<div className="git-empty-state"><GitBranch size={28}/><strong>{project?'Proyecto compartido':'Lo siento, no hay un proyecto común asignado'}</strong><span>{project?'Todos los agentes del grupo apuntan a esta carpeta.':'Asigna la misma carpeta a todos los agentes para mostrar el proyecto aquí.'}</span></div></div>;
   if(!project)return <div className="git-empty-state"><FileDiff size={28}/><strong>Elige un proyecto</strong><span>Asigna una carpeta al agente para revisar su repositorio.</span></div>;
-  if(status&&!status.available)return <div className="git-empty-state"><GitBranch size={28}/><strong>Sin repositorio Git</strong><span>{status.reason||'Este proyecto todavía no tiene un repositorio Git.'}</span></div>;
+  if(status&&!status.available)return <div className="git-source-panel">{panelHeading}{projectDivider}{error&&<div className="git-panel-message error"><AlertCircle size={14}/><span>{error}</span><button type="button" onClick={()=>setError('')} aria-label="Cerrar aviso"><X size={12}/></button></div>}{githubNotice&&<div className="git-panel-message git-github-success"><Check size={14}/><span>{githubNotice}</span></div>}<div className={`git-empty-state git-no-repository${publishOpen?' is-publishing':''}`}>{!publishOpen&&<><GitBranch size={28}/><strong>Este proyecto aún no tiene Git</strong><span>Inicializa un repositorio local y publícalo en tu cuenta de GitHub.</span><button type="button" className="git-publish-trigger" disabled={!!busyAction} onClick={openPublishForm}><Github size={14}/> Crear y publicar en GitHub</button></>}{githubPublishCard}</div></div>;
 
   const currentDiff=selection?.result?(diffTab==='staged'?selection.result.staged:selection.result.working):'';
   const closeDiff=()=>{setSelection(null);setDiffError('');};
@@ -105,6 +139,9 @@ export default function GitSourcePanel({ chatId, project, isGroup, leftOffset, o
     {panelHeading}
     {projectDivider}
     <GitPresence open={addRemoteOpen} flow><form className="git-inline-form git-remote-form" onSubmit={event=>{event.preventDefault();void runAction('addRemote',{name:remoteName,url:remoteUrl});}}><input value={remoteName} onChange={event=>setRemoteName(event.target.value)} placeholder="origin" aria-label="Nombre del remoto"/><input value={remoteUrl} onChange={event=>setRemoteUrl(event.target.value)} placeholder="URL del repositorio" aria-label="URL del remoto"/><div><button type="button" onClick={()=>setAddRemoteOpen(false)}>Cancelar</button><button type="submit" disabled={!remoteUrl.trim()||!!busyAction}>Agregar</button></div></form></GitPresence>
+    {githubNotice&&<div className="git-panel-message git-github-success"><Check size={14}/><span>{githubNotice}</span></div>}
+    {status?.available&&!status.remotes?.length&&<div className="git-github-prompt"><span><Github size={14}/><span>Publica este repositorio en tu cuenta de GitHub.</span></span><button type="button" disabled={!!busyAction} onClick={openPublishForm}>Publicar</button></div>}
+    {githubPublishCard}
     {error&&<div className="git-panel-message error"><AlertCircle size={14}/><span>{error}</span><button type="button" onClick={()=>setError('')} aria-label="Cerrar aviso"><X size={12}/></button></div>}
     {!status?<div className="git-skeleton" role="status" aria-label="Cargando estado del repositorio">
       <div className="git-skeleton-branch"><i/><b/><em/></div>

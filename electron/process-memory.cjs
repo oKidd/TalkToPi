@@ -6,8 +6,18 @@ function parseWindowsProcessRows(raw){
     pid:Number(row.ProcessId??row.pid),
     parentPid:Number(row.ParentProcessId??row.parentPid),
     name:String(row.Name??row.name??'Proceso desconocido'),
+    commandLine:String(row.CommandLine??row.commandLine??''),
     workingSetBytes:Number(row.WorkingSetSize??row.workingSetBytes),
   })).filter(row=>Number.isInteger(row.pid)&&row.pid>0&&Number.isInteger(row.parentPid)&&Number.isFinite(row.workingSetBytes)&&row.workingSetBytes>=0);
+}
+
+function findProjectProcessRoots(rows,projectPaths,knownRoots=[]){
+  const normalize=value=>String(value||'').trim().replace(/[\\/]+/g,'\\').replace(/\\+$/,'').toLowerCase();
+  const tokens=[...new Set(projectPaths.map(normalize).filter(value=>value.length>=8))],known=new Set(knownRoots.map(root=>Number(root.pid))),byPid=new Map(rows.map(row=>[row.pid,row])),related=[];
+  const add=row=>{if(row&&!known.has(row.pid)){known.add(row.pid);related.push({pid:row.pid,kind:'project'});}};
+  for(const root of knownRoots.filter(item=>item.kind==='electron')){let current=byPid.get(Number(root.pid));for(let depth=0;current&&depth<4;depth++){current=byPid.get(current.parentPid);if(current&&/^(node|electron)\.exe$/i.test(current.name))add(current);}}
+  for(const row of rows)if(tokens.some(token=>normalize(row.commandLine).includes(token)))add(row);
+  return related;
 }
 
 function processCategory(kind){
@@ -35,4 +45,4 @@ function measureProcessTree(rows,roots,excludedPids=[]){
   return {totalMB,electronMemoryMB:Math.round(sums.electron*10)/10,childMemoryMB:Math.round((totalMB-sums.electron)*10)/10,byCategoryMB:Object.fromEntries(Object.entries(sums).map(([kind,value])=>[kind,Math.round(value*10)/10])),processes,missingPids:[...new Set(missingPids)]};
 }
 
-module.exports={parseWindowsProcessRows,measureProcessTree};
+module.exports={parseWindowsProcessRows,findProjectProcessRoots,measureProcessTree};

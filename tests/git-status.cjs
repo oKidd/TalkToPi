@@ -4,9 +4,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary } = require('../electron/git-status.cjs');
+const { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary, validateGitHubRepositoryName } = require('../electron/git-status.cjs');
 
 function git(repo, ...args) { execFileSync('git', ['-C', repo, ...args], { stdio: 'ignore' }); }
+
+test('valida nombres de repositorio GitHub sin permitir opciones ni rutas',()=>{
+  assert.equal(validateGitHubRepositoryName(' my-project_2.0 '),'my-project_2.0');
+  for(const name of ['','..','.','../project','repo name','--upload-pack=bad','a'.repeat(101)])assert.throws(()=>validateGitHubRepositoryName(name),/Nombre de repositorio no válido/);
+});
 
 test('Git Source Control devuelve rama, commits y archivos cambiados', async () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'talktopi-git-'));
@@ -64,6 +69,16 @@ test('Git Source Control devuelve rama, commits y archivos cambiados', async () 
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
+});
+
+test('Preparar todo omite el nombre reservado NUL sin dejar de preparar el resto',async()=>{
+  const repo=fs.mkdtempSync(path.join(os.tmpdir(),'talktopi-git-reserved-'));
+  try{
+    git(repo,'init');fs.writeFileSync(path.join(repo,'ready.txt'),'ready');fs.writeFileSync(path.join(repo,'NUL'),'accidental artifact');
+    const status=await runGitAction(repo,'stageAll');
+    assert.equal(status.changes.find(change=>change.path==='ready.txt').staged,true);
+    assert.equal(status.changes.find(change=>change.path==='NUL').staged,false);
+  }finally{fs.rmSync(repo,{recursive:true,force:true});}
 });
 
 test('Git Source Control muestra repositorios vacíos y detecta carpetas sin Git', async () => {
