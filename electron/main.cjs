@@ -15,7 +15,7 @@ const { StringDecoder } = require('node:string_decoder');
 const { pathToFileURL, fileURLToPath } = require('node:url');
 const os = require('node:os');
 const { resolvePiInvocation } = require('./pi-runtime.cjs');
-const { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary, publishGitHubRepository, githubAccounts, githubLogin, withGitChildTracker } = require('./git-status.cjs');
+const { readGitStatus, readGitPendingCount, runGitAction, readGitDiff, readGitChangeSummary, publishGitHubRepository, githubAccounts, githubLogin, withGitChildTracker } = require('./git-status.cjs');
 const { fetchDiscoveryItems, translateDiscoveryItems } = require('./discovery-feed.cjs');
 const { parseWindowsProcessRows, findProjectProcessRoots, measureProcessTree } = require('./process-memory.cjs');
 const performance=globalThis.performance||{now:()=>Date.now()};
@@ -1403,6 +1403,7 @@ app.whenReady().then(()=>{
       case 'gitHubLogin':return withGitChildTracker((child,kind)=>registerManagedChild(child,kind),()=>githubLogin(!!data?.force));
       case 'gitPublishGithub':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)throw Error('Este chat todavía no tiene una carpeta de proyecto.');return withGitChildTracker((child,kind)=>registerManagedChild(child,kind),()=>publishGitHubRepository(chat.project,data||{}));}
       case 'gitStatus':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)return {available:false,reason:'Este agente todavía no tiene una carpeta de proyecto.'};return withGitChildTracker((child,kind)=>registerManagedChild(child,kind),()=>readGitStatus(chat.project));}
+      case 'gitPendingCount':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)return {available:false,count:0,changes:0,ahead:0};return withGitChildTracker((child,kind)=>registerManagedChild(child,kind),()=>readGitPendingCount(chat.project));}
       case 'gitAction':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)throw Error('Este agente todavía no tiene una carpeta de proyecto.');const result=await withGitChildTracker((child,kind)=>registerManagedChild(child,kind),()=>runGitAction(chat.project,String(data?.action||''),data||{}));send('diagnostic',`Git · ${chat.name}: ${String(data?.action||'')}`);return result;}
       case 'gitDiff':{const chat=chatById(data?.id);if(!chat)throw Error('Agente no encontrado');if(!chat.project)throw Error('Este agente todavía no tiene una carpeta de proyecto.');return withGitChildTracker((child,kind)=>registerManagedChild(child,kind),()=>readGitDiff(chat.project,String(data?.path||'')));}
       case 'gitGenerateCommitMessage':{const chat=chatById(data?.id);if(!chat)throw Error('Chat no encontrado');if(!chat.project)throw Error('Este chat todavía no tiene una carpeta de proyecto.');return generateGitCommitMessage(chat);}

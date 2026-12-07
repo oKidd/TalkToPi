@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary, validateGitHubRepositoryName } = require('../electron/git-status.cjs');
+const { readGitStatus, readGitPendingCount, runGitAction, readGitDiff, readGitChangeSummary, validateGitHubRepositoryName } = require('../electron/git-status.cjs');
 
 function git(repo, ...args) { execFileSync('git', ['-C', repo, ...args], { stdio: 'ignore' }); }
 
@@ -32,6 +32,7 @@ test('Git Source Control devuelve rama, commits y archivos cambiados', async () 
     assert.equal(status.history[0].subject, 'initial commit');
     assert.equal(status.history.length, 1);
     assert.deepEqual(status.changes.map(change => change.path).sort(), ['new.txt', 'readme.md']);
+    assert.deepEqual(await readGitPendingCount(repo),{available:true,count:2,changes:2,ahead:0});
     assert.equal(status.changes.find(change => change.path === 'new.txt').kind, 'untracked');
     assert.equal(status.changes.find(change => change.path === 'readme.md').kind, 'modified');
     assert.match((await readGitDiff(repo,'readme.md')).working,/\+updated/);
@@ -53,6 +54,7 @@ test('Git Source Control devuelve rama, commits y archivos cambiados', async () 
     updated=await runGitAction(repo,'commit',{message:'Reviewable commit'});
     assert.equal(updated.head.subject,'Reviewable commit');
     assert.equal(updated.changes.length,0);
+    assert.equal((await readGitPendingCount(repo)).count,0);
     const baseBranch=updated.branch;
     updated=await runGitAction(repo,'createBranch',{branch:'talktopi-feature'});
     assert.equal(updated.branch,'talktopi-feature');

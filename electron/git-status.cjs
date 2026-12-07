@@ -47,6 +47,20 @@ const parseHistoryCommit = line => {
   return { hash, shortHash, subject, author, date, decorations };
 };
 
+async function readGitPendingCount(projectPath) {
+  const root=await repositoryRoot(projectPath);
+  if(!root)return {available:false,count:0,changes:0,ahead:0};
+  const output=await git(root,['status','--porcelain=v1','--branch','--untracked-files=all','-z']);
+  const entries=output.split('\0').filter(Boolean),header=entries[0]||'';
+  let changes=0;
+  for(let i=1;i<entries.length;i++){
+    const code=entries[i].slice(0,2);changes++;
+    if(code.includes('R')||code.includes('C'))i++;
+  }
+  const ahead=Number(header.match(/ahead (\d+)/)?.[1]||0);
+  return {available:true,count:changes+ahead,changes,ahead};
+}
+
 async function readGitStatus(projectPath) {
   const root = await repositoryRoot(projectPath);
   if (!root) return { available: false, reason: 'Este proyecto todavía no tiene un repositorio Git.' };
@@ -254,4 +268,4 @@ async function readGitDiff(projectPath, filePath) {
   return { path: filePath, working, staged, untracked: change.kind === 'untracked' };
 }
 
-module.exports = { readGitStatus, runGitAction, readGitDiff, readGitChangeSummary, publishGitHubRepository, validateGitHubRepositoryName, githubAccounts, githubLogin, withGitChildTracker };
+module.exports = { readGitStatus, readGitPendingCount, runGitAction, readGitDiff, readGitChangeSummary, publishGitHubRepository, validateGitHubRepositoryName, githubAccounts, githubLogin, withGitChildTracker };
